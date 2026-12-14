@@ -303,6 +303,61 @@ class _ScraplingLiveScraper:
             )
         return {"count": len(matches), "matches": matches}
 
+    def fetch_live_fotmob_leagues(self) -> List[Dict[str, Any]]:
+        """Scrapes live/ongoing Arabic & top league matches from FotMob public pages."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        target_ids = ["536", "519", "530", "544", "516", "535", "538", "524", "529", "42", "47", "87"]
+
+        def _scrape_one(lid: str) -> List[Dict[str, Any]]:
+            page = self._get_next_data(f"https://www.fotmob.com/leagues/{lid}/overview/league")
+            if not page:
+                return []
+            details = page.get("details") or {}
+            lname = details.get("name") or ""
+            country = details.get("country") or ""
+            fx = page.get("fixtures") or {}
+            all_matches = fx.get("allMatches") or ((page.get("overview") or {}).get("leagueOverviewMatches")) or []
+            out: List[Dict[str, Any]] = []
+            for m in all_matches:
+                if not isinstance(m, dict):
+                    continue
+                st = m.get("status") or {}
+                if st.get("started") and not st.get("finished") and not st.get("cancelled"):
+                    h = m.get("home") or {}
+                    a = m.get("away") or {}
+                    out.append(
+                        {
+                            "id": str(m.get("id") or ""),
+                            "league_id": lid,
+                            "leagueName": lname,
+                            "country": country,
+                            "league_logo": f"https://images.fotmob.com/image_resources/logo/leaguelogo/dark/{lid}.png",
+                            "home": {
+                                "id": str(h.get("id") or ""),
+                                "name": h.get("name") or "",
+                                "shortName": h.get("shortName") or h.get("name") or "",
+                                "score": h.get("score") or 0,
+                                "logo": f"https://images.fotmob.com/image_resources/logo/teamlogo/{h.get('id')}.png" if h.get("id") else None,
+                            },
+                            "away": {
+                                "id": str(a.get("id") or ""),
+                                "name": a.get("name") or "",
+                                "shortName": a.get("shortName") or a.get("name") or "",
+                                "score": a.get("score") or 0,
+                                "logo": f"https://images.fotmob.com/image_resources/logo/teamlogo/{a.get('id')}.png" if a.get("id") else None,
+                            },
+                            "status": st,
+                        }
+                    )
+            return out
+
+        out_all: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for res in pool.map(_scrape_one, target_ids):
+                out_all.extend(res)
+        return out_all
+
     def fetch_standings(self, norm_id: str) -> Dict[str, Any]:
         # 1. SofaScore league ID (`ss_16641`, etc.)
         ss_tid: Optional[str] = None
@@ -419,6 +474,47 @@ class _ScraplingLiveScraper:
         raise ValueError(f"Player {norm_id} unavailable")
 
 
+def _normalize_espn_football_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(ev, dict):
+        return None
+    if ev.get("sport") not in (None, "football"):
+        return None
+    eid = ev.get("id")
+    if not eid:
+        return None
+    st_raw = str(ev.get("status") or "").lower()
+    ht = ev.get("homeTeam") or {}
+    at = ev.get("awayTeam") or {}
+    tid = ev.get("tournament_id")
+    return {
+        "id": str(eid),
+        "league_id": str(tid) if tid else "",
+        "leagueName": ev.get("tournament_name") or "",
+        "country": ev.get("category_name") or "",
+        "home": {
+            "id": str(ht.get("id") or ""),
+            "name": ht.get("name") or "",
+            "shortName": ht.get("shortName") or ht.get("name") or "",
+            "score": (ev.get("homeScore") or {}).get("current") or 0,
+            "logo": ht.get("logo"),
+        },
+        "away": {
+            "id": str(at.get("id") or ""),
+            "name": at.get("name") or "",
+            "shortName": at.get("shortName") or at.get("name") or "",
+            "score": (ev.get("awayScore") or {}).get("current") or 0,
+            "logo": at.get("logo"),
+        },
+        "status": {
+            "started": st_raw in ("live", "inprogress", "finished", "completed"),
+            "finished": st_raw in ("finished", "completed"),
+            "cancelled": st_raw in ("canceled", "cancelled"),
+            "utcTime": ev.get("startTimestamp"),
+            "minute": ev.get("minute"),
+        },
+    }
+
+
 class FotMobLiveProvider:
     """Async live provider combining Scrapling + curl_cffi (SofaScore & FotMob web)
     with TTL caching, stale-on-error fallback, and ESPN fallback.
@@ -521,10 +617,10 @@ class FotMobLiveProvider:
                         if isinstance(m, dict)
                     ],
                 }
-            # Combine SofaScore live events + ESPN live events for maximum coverage
+            # Combine SofaScore + FotMob Arabic leagues + ESPN football live events
             ss_task = asyncio.to_thread(self._scraper.fetch_live_sofascore)
             espn_task = (
-                self._espn.list_events(statuses=["live"], limit=60)
+                self._espn.list_events(sport="football", statuses=["live"], limit=60)
                 if self._espn is not None
                 else asyncio.sleep(0, result=[])
             )
@@ -532,17 +628,27 @@ class FotMobLiveProvider:
             matches: List[Dict[str, Any]] = []
             if isinstance(ss_res, dict):
                 matches.extend(ss_res.get("matches") or [])
-            if isinstance(espn_res, list) and espn_res and not matches:
-                matches.extend(espn_res)
-            if not matches and isinstance(ss_res, Exception):
-                raise ss_res
+            if not matches:
+                try:
+                    fm_live = await asyncio.to_thread(self._scraper.fetch_live_fotmob_leagues)
+                    matches.extend(fm_live)
+                except Exception:
+                    pass
+            if isinstance(espn_res, list):
+                seen_ids = {str(m.get("id")) for m in matches}
+                for ev in espn_res:
+                    norm = _normalize_espn_football_event(ev)
+                    if norm and norm["id"] not in seen_ids:
+                        seen_ids.add(norm["id"])
+                        matches.append(norm)
             return {"count": len(matches), "matches": matches}
 
         async def _espn_fb() -> Optional[Dict[str, Any]]:
             if self._espn is None:
                 return None
-            events = await self._espn.list_events(statuses=["live"], limit=60)
-            return {"count": len(events), "matches": events}
+            events = await self._espn.list_events(sport="football", statuses=["live"], limit=60)
+            norm = [n for n in (_normalize_espn_football_event(e) for e in events) if n is not None]
+            return {"count": len(norm), "matches": norm}
 
         return await self._fetch_with_cache("live", self.TTL_LIVE, _fetch, _espn_fb)
 
