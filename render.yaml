@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: scorelive-gateway
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATA_PROVIDER
+        value: espn
+      - key: ESPN_CACHE_TTL_SECONDS
+        value: "20"
+      - key: ESPN_STATIC_CACHE_TTL_SECONDS
+        value: "300"
+      - key: ESPN_LIVE_POLL_SECONDS
+        value: "15"
+      - key: SOFASCORE_SCRAPER_URL
+        value: ""
+      - key: WEBHOOK_ALLOW_UNSIGNED
+        value: "false"

@@ -1,0 +1,745 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
+import logging
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+import httpx
+
+from app.broadcaster import LiveBroadcaster
+from app.config import GatewaySettings
+from app.espn_provider import EspnProvider
+from app.fotmob_provider import FotMobLiveProvider
+from app.security import verify_sofascore_signature
+
+logger = logging.getLogger("scorelive.gateway")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+WEBHOOK_SCHEMA = "sofascore.webhook/1"
+
+
+class GatewayState:
+    def __init__(
+        self,
+        settings: GatewaySettings,
+        http_client: Optional[httpx.AsyncClient] = None,
+        espn_client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        self.settings = settings
+        self.broadcaster = LiveBroadcaster()
+        self._injected_client = http_client
+        self._injected_espn_client = espn_client
+        self.client: Optional[httpx.AsyncClient] = http_client
+        self.espn_client: Optional[httpx.AsyncClient] = espn_client
+        self.espn: Optional[EspnProvider] = None
+        self.fotmob: Optional[FotMobLiveProvider] = None
+        self._poll_task: Optional[asyncio.Task[None]] = None
+        self._espn_poll_task: Optional[asyncio.Task[None]] = None
+        self._search_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._last_live_snapshot: Dict[int, Tuple[str, Optional[int], Optional[int], str]] = {}
+        self._live_seq: int = 1000
+
+    @property
+    def uses_espn(self) -> bool:
+        return self.settings.data_provider in ("espn", "hybrid")
+
+    @property
+    def uses_scraper(self) -> bool:
+        return self.settings.data_provider in ("scraper", "hybrid") and (
+            bool(self.settings.scraper_base_url) or self._injected_client is not None
+        )
+
+    def upstream_headers(self) -> Dict[str, str]:
+        headers: Dict[str, str] = {"Accept": "application/json"}
+        token = self.settings.sofascore_scraper_token.strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    async def start(self) -> None:
+        if self.client is None and self.settings.scraper_base_url:
+            self.client = httpx.AsyncClient(
+                base_url=self.settings.scraper_base_url,
+                timeout=httpx.Timeout(self.settings.request_timeout_seconds),
+            )
+        if self.espn_client is None:
+            self.espn_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.settings.request_timeout_seconds),
+                follow_redirects=True,
+            )
+        self.espn = EspnProvider(
+            self.espn_client,
+            scoreboard_ttl=self.settings.espn_cache_ttl_seconds,
+            static_ttl=self.settings.espn_static_cache_ttl_seconds,
+        )
+        self.fotmob = FotMobLiveProvider(espn_provider=self.espn)
+        await self.fotmob.start()
+        if self._injected_client is None and self.uses_scraper:
+            self._poll_task = asyncio.create_task(self._poll_changes_loop())
+        if self._injected_espn_client is None and self.uses_espn:
+            self._espn_poll_task = asyncio.create_task(self._poll_espn_live_loop())
+
+    async def stop(self) -> None:
+        for task in (self._poll_task, self._espn_poll_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        if self.client is not None and self._injected_client is None:
+            await self.client.aclose()
+        if self.espn_client is not None and self._injected_espn_client is None:
+            await self.espn_client.aclose()
+        if self.fotmob is not None:
+            await self.fotmob.close()
+
+    async def _poll_espn_live_loop(self) -> None:
+        """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
+        while True:
+            try:
+                await asyncio.sleep(self.settings.espn_live_poll_seconds)
+                if self.broadcaster.client_count == 0 or self.espn is None:
+                    continue
+                events = await self.espn.list_events(statuses=["live", "scheduled"], limit=60)
+                self.broadcaster.last_poll_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                for ev in events:
+                    eid = ev["id"]
+                    status = str(ev.get("status") or "")
+                    sc = ev.get("score") or {}
+                    h_val = sc.get("home")
+                    a_val = sc.get("away")
+                    clock = str(ev.get("clock") or "")
+                    sig = (status, h_val if isinstance(h_val, int) else None, a_val if isinstance(a_val, int) else None, clock)
+                    prev = self._last_live_snapshot.get(eid)
+                    self._last_live_snapshot[eid] = sig
+                    if prev is None or prev == sig:
+                        continue
+                    self._live_seq += 1
+                    ev_type = (
+                        "live.score_changed"
+                        if (prev[1] != sig[1] or prev[2] != sig[2])
+                        else "live.status_changed"
+                    )
+                    await self.broadcaster.publish_envelope(
+                        {
+                            "stream": "live",
+                            "seq": self._live_seq,
+                            "type": ev_type,
+                            "ts": self.broadcaster.last_poll_utc,
+                            "event_id": eid,
+                            "sport": ev.get("sport"),
+                            "tournament_id": ev.get("tournament_id"),
+                            "source": "espn_poll",
+                            "data": ev,
+                        },
+                        from_webhook=False,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("ESPN live poll tick failed (%s)", type(exc).__name__)
+
+    async def _poll_changes_loop(self) -> None:
+        """Fallback diff poller reading stored `/api/v1/changes` from the optional scraper."""
+        while True:
+            try:
+                await asyncio.sleep(self.settings.poll_fallback_seconds)
+                if self.broadcaster.client_count == 0 or self.client is None:
+                    continue
+                params: Dict[str, Any] = {"limit": 50, "include": "names"}
+                if self.broadcaster.last_change_seq > 0:
+                    params["after_seq"] = self.broadcaster.last_change_seq
+                resp = await self.client.get(
+                    "/api/v1/changes",
+                    params=params,
+                    headers=self.upstream_headers(),
+                )
+                self.broadcaster.last_poll_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                if resp.status_code != 200:
+                    continue
+                body = resp.json()
+                items = body.get("data") or []
+                for item in items:
+                    seq = item.get("seq")
+                    if isinstance(seq, int) and seq > self.broadcaster.last_change_seq:
+                        self.broadcaster.last_change_seq = seq
+                    await self.broadcaster.publish_envelope(
+                        {
+                            "stream": "change",
+                            "seq": seq,
+                            "type": "change.recorded",
+                            "ts": item.get("recorded_at_utc"),
+                            "event_id": item.get("event_id"),
+                            "sport": item.get("sport"),
+                            "tournament_id": item.get("tournament_id"),
+                            "source": "poll",
+                            "data": item,
+                        },
+                        from_webhook=False,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Fallback poll tick failed (%s)", type(exc).__name__)
+
+
+def create_app(
+    settings: Optional[GatewaySettings] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    espn_client: Optional[httpx.AsyncClient] = None,
+) -> FastAPI:
+    cfg = settings or GatewaySettings()
+    state = GatewayState(cfg, http_client=http_client, espn_client=espn_client)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await state.start()
+        try:
+            yield
+        finally:
+            await state.stop()
+
+    app = FastAPI(
+        title="ScoreLive Mobile Gateway",
+        description="Read-only mobile API gateway (ESPN JSON + optional SofaScore Scraper + WebSocket/SSE broadcaster).",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    app.state.gateway = state
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.parsed_cors_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+    )
+
+    async def proxy_get(
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> JSONResponse:
+        if state.client is None:
+            raise HTTPException(status_code=503, detail="Scraper upstream not configured")
+        cleaned = {k: v for k, v in (params or {}).items() if v is not None}
+        try:
+            resp = await state.client.get(path, params=cleaned, headers=state.upstream_headers())
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail={"code": "upstream_unreachable", "message": f"Scraper unreachable: {type(exc).__name__}"},
+            ) from exc
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = {"error": {"code": "upstream_invalid", "message": "Invalid JSON from scraper"}}
+        return JSONResponse(status_code=resp.status_code, content=payload)
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        upstream_ok = False
+        upstream_status: Optional[int] = None
+        espn_ok = False
+        if state.uses_espn and state.espn is not None:
+            espn_ok = await state.espn.health_check()
+            if espn_ok:
+                upstream_ok = True
+                upstream_status = 200
+        if state.client is not None and (state.uses_scraper or not upstream_ok):
+            try:
+                r = await state.client.get("/api/v1/health", headers=state.upstream_headers())
+                upstream_status = r.status_code
+                if r.status_code == 200:
+                    upstream_ok = True
+            except httpx.RequestError:
+                pass
+        return {
+            "status": "ok",
+            "provider": cfg.data_provider,
+            "espn_ok": espn_ok,
+            "upstream_ok": upstream_ok,
+            "upstream_status": upstream_status,
+            "live_clients": state.broadcaster.client_count,
+            "last_webhook_utc": state.broadcaster.last_webhook_utc,
+            "last_poll_utc": state.broadcaster.last_poll_utc,
+        }
+
+    # --- Signed webhook receiver from `ssc watch` ---
+    @app.post("/webhooks/sofascore")
+    async def receive_webhook(
+        request: Request,
+        x_sofascore_signature: Optional[str] = Header(default=None, alias="X-Sofascore-Signature"),
+    ) -> Dict[str, Any]:
+        raw_body = await request.body()
+        if not cfg.webhook_allow_unsigned:
+            if not verify_sofascore_signature(
+                cfg.webhook_secret,
+                x_sofascore_signature,
+                raw_body,
+                tolerance_seconds=cfg.webhook_tolerance_seconds,
+            ):
+                raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+        if payload.get("schema") != WEBHOOK_SCHEMA or not isinstance(payload.get("events"), list):
+            raise HTTPException(status_code=400, detail="Unsupported webhook schema")
+
+        delivered = 0
+        deduplicated = 0
+        for env in payload["events"]:
+            if not isinstance(env, dict):
+                continue
+            accepted = await state.broadcaster.publish_envelope(env, from_webhook=True)
+            if accepted:
+                delivered += 1
+            else:
+                deduplicated += 1
+
+        return {"status": "ok", "delivered": delivered, "deduplicated": deduplicated}
+
+    # --- Real-time WebSocket & SSE ---
+    @app.websocket("/ws/live")
+    async def ws_live(websocket: WebSocket) -> None:
+        sub = await state.broadcaster.register_ws(websocket)
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if msg.get("type") == "ping":
+                    await websocket.send_json({"type": "pong", "ts": datetime.now(timezone.utc).isoformat()})
+                    continue
+                subscribe = msg.get("subscribe")
+                if isinstance(subscribe, dict):
+                    sports = subscribe.get("sports")
+                    if isinstance(sports, list):
+                        sub.sports = {str(s) for s in sports if s}
+                    event_ids = subscribe.get("event_ids")
+                    if isinstance(event_ids, list):
+                        sub.event_ids = {int(e) for e in event_ids if isinstance(e, int)}
+                    await websocket.send_json(
+                        {
+                            "type": "system.subscribed",
+                            "sports": sorted(sub.sports),
+                            "event_ids": sorted(sub.event_ids),
+                        }
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await state.broadcaster.unregister_ws(sub)
+
+    @app.get("/api/mobile/v1/live/stream")
+    async def sse_live(request: Request) -> StreamingResponse:
+        queue = await state.broadcaster.register_sse()
+
+        async def event_generator():
+            try:
+                hello = {
+                    "type": "system.hello",
+                    "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+                yield f"event: system.hello\ndata: {json.dumps(hello)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        line = await asyncio.wait_for(queue.get(), timeout=20.0)
+                        yield line
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                await state.broadcaster.unregister_sse(queue)
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    # --- Read-only Mobile API endpoints ---
+    @app.get("/api/mobile/v1/sports")
+    async def list_sports() -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            data = state.espn.list_sports()
+            return JSONResponse(content={"data": data, "page": {"limit": len(data), "next_cursor": None}})
+        return await proxy_get("/api/v1/sports")
+
+    @app.get("/api/mobile/v1/sports/{slug}")
+    async def get_sport(slug: str) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            item = state.espn.get_sport(slug)
+            if item is not None:
+                return JSONResponse(content={"data": item})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Sport not found"})
+        return await proxy_get(f"/api/v1/sports/{slug}")
+
+    @app.get("/api/mobile/v1/events")
+    async def list_events(
+        sport: Optional[str] = None,
+        tournament: Optional[List[int]] = Query(default=None),
+        season: Optional[List[int]] = Query(default=None),
+        participant: Optional[List[int]] = Query(default=None),
+        status: Optional[List[str]] = Query(default=None),
+        from_: Optional[str] = Query(default=None, alias="from"),
+        to: Optional[str] = None,
+        q: Optional[str] = None,
+        sort: str = "-start_utc",
+        include: Optional[List[str]] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        cursor: Optional[str] = None,
+    ) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            items = await state.espn.list_events(
+                sport=sport,
+                tournament_ids=tournament,
+                statuses=status,
+                from_utc=from_,
+                q=q,
+                limit=limit,
+            )
+            if items or not state.uses_scraper:
+                return JSONResponse(content={"data": items, "page": {"limit": limit, "next_cursor": None}})
+        params: Dict[str, Any] = {
+            "sport": sport,
+            "tournament": tournament,
+            "season": season,
+            "participant": participant,
+            "status": status,
+            "from": from_,
+            "to": to,
+            "q": q,
+            "sort": sort,
+            "include": include,
+            "limit": limit,
+            "cursor": cursor,
+        }
+        return await proxy_get("/api/v1/events", params)
+
+    @app.get("/api/mobile/v1/events/{event_id}")
+    async def get_event(event_id: int) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            ev = await state.espn.get_event(event_id)
+            if ev is not None:
+                return JSONResponse(content={"data": ev})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Event not found"})
+        return await proxy_get(f"/api/v1/events/{event_id}")
+
+    @app.get("/api/mobile/v1/events/{event_id}/extra")
+    async def get_event_extra(event_id: int) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            extra = await state.espn.get_event_extra(event_id)
+            if extra.get("venue") is not None or not state.uses_scraper:
+                return JSONResponse(content={"data": extra})
+        return await proxy_get(f"/api/v1/events/{event_id}/extra")
+
+    @app.get("/api/mobile/v1/events/{event_id}/slices")
+    async def list_event_slices(event_id: int) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            slices = await state.espn.list_event_slices(event_id)
+            if slices or not state.uses_scraper:
+                return JSONResponse(content={"data": slices})
+        return await proxy_get(f"/api/v1/events/{event_id}/slices")
+
+    @app.get("/api/mobile/v1/events/{event_id}/slices/{key}")
+    async def get_event_slice(event_id: int, key: str, sub: str = "") -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            sl = await state.espn.get_event_slice(event_id, key)
+            if sl is not None:
+                return JSONResponse(content=sl)
+            if not state.uses_scraper:
+                return JSONResponse(content={"data": {}})
+        return await proxy_get(f"/api/v1/events/{event_id}/slices/{key}", {"sub": sub})
+
+    @app.get("/api/mobile/v1/events/{event_id}/odds")
+    async def list_event_odds(event_id: int) -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": []})
+        return await proxy_get(f"/api/v1/events/{event_id}/odds")
+
+    @app.get("/api/mobile/v1/events/{event_id}/odds/{key}")
+    async def get_event_odds_snapshots(
+        event_id: int,
+        key: str,
+        sub: Optional[str] = None,
+        history: bool = True,
+    ) -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": {}})
+        return await proxy_get(
+            f"/api/v1/events/{event_id}/odds/{key}",
+            {"sub": sub, "history": history},
+        )
+
+    @app.get("/api/mobile/v1/tournaments")
+    async def list_tournaments(
+        sport: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        cursor: Optional[str] = None,
+    ) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            items = state.espn.list_tournaments(sport=sport, q=q, limit=limit)
+            if items or not state.uses_scraper:
+                return JSONResponse(content={"data": items, "page": {"limit": limit, "next_cursor": None}})
+        return await proxy_get(
+            "/api/v1/tournaments",
+            {"sport": sport, "q": q, "limit": limit, "cursor": cursor},
+        )
+
+    @app.get("/api/mobile/v1/tournaments/{tournament_id}")
+    async def get_tournament(tournament_id: int) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            item = state.espn.get_tournament(tournament_id)
+            if item is not None:
+                return JSONResponse(content={"data": item})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Tournament not found"})
+        return await proxy_get(f"/api/v1/tournaments/{tournament_id}")
+
+    @app.get("/api/mobile/v1/tournaments/{tournament_id}/seasons")
+    async def list_tournament_seasons(
+        tournament_id: int,
+        include: Optional[List[str]] = Query(default=None),
+    ) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            items = state.espn.list_tournament_seasons(tournament_id)
+            if items or not state.uses_scraper:
+                return JSONResponse(content={"data": items})
+        return await proxy_get(
+            f"/api/v1/tournaments/{tournament_id}/seasons",
+            {"include": include},
+        )
+
+    @app.get("/api/mobile/v1/seasons/{season_id}")
+    async def get_season(season_id: int) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            item = state.espn.get_season(season_id)
+            if item is not None:
+                return JSONResponse(content={"data": item})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Season not found"})
+        return await proxy_get(f"/api/v1/seasons/{season_id}")
+
+    @app.get("/api/mobile/v1/seasons/{season_id}/standings")
+    async def get_season_standings(
+        season_id: int,
+        table: Optional[str] = None,
+    ) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            standings = await state.espn.get_standings(season_id)
+            if standings is not None:
+                return JSONResponse(content={"data": standings})
+            if not state.uses_scraper:
+                return JSONResponse(content={"data": {"tables": []}})
+        return await proxy_get(f"/api/v1/seasons/{season_id}/standings", {"table": table})
+
+    @app.get("/api/mobile/v1/seasons/{season_id}/slices")
+    async def list_season_slices(season_id: int) -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": []})
+        return await proxy_get(f"/api/v1/seasons/{season_id}/slices")
+
+    @app.get("/api/mobile/v1/seasons/{season_id}/slices/{key}")
+    async def get_season_slice(season_id: int, key: str, sub: str = "") -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": {}})
+        return await proxy_get(f"/api/v1/seasons/{season_id}/slices/{key}", {"sub": sub})
+
+    @app.get("/api/mobile/v1/teams/{team_id}")
+    async def get_team(
+        team_id: int,
+        sport: Optional[str] = None,
+        league: Optional[str] = None,
+    ) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            team = await state.espn.get_team(team_id, sport=sport, league=league)
+            if team is not None:
+                return JSONResponse(content={"data": team})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Team not found"})
+        return await proxy_get(f"/api/v1/teams/{team_id}")
+
+    @app.get("/api/mobile/v1/players/{player_id}")
+    async def get_player(player_id: int, sport: Optional[str] = None) -> JSONResponse:
+        if state.uses_espn and state.espn is not None:
+            player = await state.espn.get_player(player_id, sport=sport)
+            if player is not None:
+                return JSONResponse(content={"data": player})
+            if not state.uses_scraper:
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Player not found"})
+
+        if state.client is None:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Player not found"})
+        team_data: Optional[Dict[str, Any]] = None
+        events: List[Dict[str, Any]] = []
+        try:
+            t_resp = await state.client.get(f"/api/v1/teams/{player_id}", headers=state.upstream_headers())
+            if t_resp.status_code == 200:
+                team_data = t_resp.json().get("data")
+            e_resp = await state.client.get(
+                "/api/v1/events",
+                params={"participant": player_id, "limit": 20, "sort": "-start_utc"},
+                headers=state.upstream_headers(),
+            )
+            if e_resp.status_code == 200:
+                events = e_resp.json().get("data") or []
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail=f"Scraper unreachable: {type(exc).__name__}") from exc
+
+        if team_data is None and not events:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Player not found in store"})
+
+        return JSONResponse(
+            content={
+                "data": {
+                    "id": player_id,
+                    "participant": team_data,
+                    "recent_events": events,
+                }
+            }
+        )
+
+    @app.get("/api/mobile/v1/search")
+    async def search(
+        q: str = Query(min_length=1, max_length=100),
+        sport: Optional[str] = None,
+        live: bool = False,
+    ) -> JSONResponse:
+        cache_key = f"{cfg.data_provider}|{q.strip().lower()}|{sport or ''}|{int(live)}"
+        cached = state._search_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 120.0:
+            return JSONResponse(content=cached[1])
+
+        if state.uses_espn and state.espn is not None:
+            results = await state.espn.search(q, sport=sport)
+            if results["catalog"] or results["events"] or not state.uses_scraper:
+                payload = {"data": results}
+                state._search_cache[cache_key] = (time.monotonic(), payload)
+                return JSONResponse(content=payload)
+
+        if state.client is None:
+            return JSONResponse(content={"data": {"catalog": [], "events": [], "remote": []}})
+
+        results_scraper: Dict[str, Any] = {"catalog": [], "events": [], "remote": []}
+        try:
+            suggest_task = state.client.get(
+                "/api/v1/catalog/suggest",
+                params={"q": q, "sport": sport, "limit": 15} if sport else {"q": q, "limit": 15},
+                headers=state.upstream_headers(),
+            )
+            events_task = state.client.get(
+                "/api/v1/events",
+                params={"q": q, "sport": sport, "limit": 20} if sport else {"q": q, "limit": 20},
+                headers=state.upstream_headers(),
+            )
+            suggest_resp, events_resp = await asyncio.gather(suggest_task, events_task)
+            if suggest_resp.status_code == 200:
+                results_scraper["catalog"] = suggest_resp.json().get("data") or []
+            if events_resp.status_code == 200:
+                results_scraper["events"] = events_resp.json().get("data") or []
+
+            if live and len(q.strip()) >= 2:
+                body: Dict[str, Any] = {"q": q.strip(), "kinds": ["tournament", "team", "player"]}
+                if sport:
+                    body["sport"] = sport
+                remote_resp = await state.client.post(
+                    "/api/v1/tournaments/search",
+                    json=body,
+                    headers=state.upstream_headers(),
+                )
+                if remote_resp.status_code == 200:
+                    results_scraper["remote"] = remote_resp.json().get("data") or []
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail=f"Scraper unreachable: {type(exc).__name__}") from exc
+
+        payload = {"data": results_scraper}
+        state._search_cache[cache_key] = (time.monotonic(), payload)
+        return JSONResponse(content=payload)
+
+    @app.get("/api/mobile/v1/changes")
+    async def list_changes(
+        sport: Optional[str] = None,
+        after_seq: Optional[int] = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": []})
+        return await proxy_get(
+            "/api/v1/changes",
+            {"sport": sport, "after_seq": after_seq, "limit": limit, "include": "names"},
+        )
+
+    @app.get("/api/mobile/v1/odds/providers")
+    async def list_odds_providers() -> JSONResponse:
+        if state.uses_espn and not state.uses_scraper:
+            return JSONResponse(content={"data": []})
+        return await proxy_get("/api/v1/odds/providers")
+
+    # ── Render Live FotMob Endpoints (with TTL cache + stale-on-error fallback) ──
+
+    @app.get("/live")
+    async def fotmob_live() -> JSONResponse:
+        if state.fotmob is None:
+            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        try:
+            payload = await state.fotmob.get_live()
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Live data unavailable: {exc}") from exc
+
+    @app.get("/standings/{league_id}")
+    async def fotmob_standings(league_id: str) -> JSONResponse:
+        if state.fotmob is None:
+            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        try:
+            payload = await state.fotmob.get_standings(league_id)
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Standings unavailable: {exc}") from exc
+
+    @app.get("/match/{match_id}")
+    async def fotmob_match(match_id: str) -> JSONResponse:
+        if state.fotmob is None:
+            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        try:
+            payload = await state.fotmob.get_match(match_id)
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Match details unavailable: {exc}") from exc
+
+    @app.get("/team/{team_id}")
+    async def fotmob_team(team_id: str) -> JSONResponse:
+        if state.fotmob is None:
+            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        try:
+            payload = await state.fotmob.get_team(team_id)
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Team details unavailable: {exc}") from exc
+
+    @app.get("/player/{player_id}")
+    async def fotmob_player(player_id: str) -> JSONResponse:
+        if state.fotmob is None:
+            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        try:
+            payload = await state.fotmob.get_player(player_id)
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Player details unavailable: {exc}") from exc
+
+    return app
+
+
+app = create_app()
