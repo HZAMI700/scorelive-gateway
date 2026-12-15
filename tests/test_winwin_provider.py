@@ -113,7 +113,11 @@ def test_winwin_provider_cache_and_stale(monkeypatch):
             return SAMPLE_WINWIN_PAYLOAD
         raise RuntimeError("upstream down")
 
+    async def fake_league_matches(lid):
+        return {"source": "winwin", "league_id": f"ww_{lid}", "count": 0, "teams": [], "matches": []}
+
     monkeypatch.setattr(provider, "_fetch_raw", fake_fetch)
+    monkeypatch.setattr(provider, "get_league_matches", fake_league_matches)
 
     async def _run():
         res1 = await provider.get_matches(arabic_only=True)
@@ -137,7 +141,11 @@ def test_winwin_endpoint_in_app(monkeypatch):
         async def fake_fetch(date=None):
             return SAMPLE_WINWIN_PAYLOAD
 
+        async def fake_league_matches(lid):
+            return {"source": "winwin", "league_id": f"ww_{lid}", "count": 0, "teams": [], "matches": []}
+
         monkeypatch.setattr(app.state.gateway.winwin, "_fetch_raw", fake_fetch)
+        monkeypatch.setattr(app.state.gateway.winwin, "get_league_matches", fake_league_matches)
         r = client.get("/winwin/matches?arabic_only=true&live_only=true")
         assert r.status_code == 200
         body = r.json()

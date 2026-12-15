@@ -62,6 +62,21 @@ _ARABIC_LEAGUE_KEYWORDS = (
     "الخليج",
 )
 
+_PRIORITY_ARABIC_LEAGUES = (
+    "2980",    # دوري روشن السعودي
+    "1880",    # الدوري المصري
+    "2639",    # البطولة المغربية الاحترافية إنوي
+    "3266",    # الدوري التونسي للمحترفين
+    "1429",    # الدوري الجزائري للمحترفين
+    "2353",    # دوري نجوم العراق
+    "2419",    # الدوري الأردني للمحترفين
+    "3354",    # الدوري الإماراتي للمحترفين
+    "1286",    # دوري أبطال أفريقيا
+    "1528",    # دوري أبطال آسيا للنخبة
+    "1544821", # دوري أبطال آسيا 2
+    "3035",    # كأس السوبر السعودي
+)
+
 _LIVE_STATUSES = {
     "live",
     "inprogress",
@@ -229,7 +244,7 @@ def parse_winwin_payload(
         )
 
         for m in raw_matches:
-            if not isinstance(m, dict):
+            if not isinstance(m, dict) or not m.get("id"):
                 continue
             if date_filter:
                 m_date = str(m.get("date") or "").strip()
@@ -409,6 +424,29 @@ class WinWinProvider:
                 live_only=live_only,
                 date_filter=date,
             )
+            if arabic_only:
+                # Supplement with league_matches_results for priority Arabic & CAF/AFC leagues
+                # because match_landing_section often omits upcoming/regional Arabic fixtures.
+                league_tasks = [
+                    self.get_league_matches(lid) for lid in _PRIORITY_ARABIC_LEAGUES
+                ]
+                league_results = await asyncio.gather(*league_tasks, return_exceptions=True)
+                seen_ids = {str(m.get("id") or "") for m in matches}
+                for lr in league_results:
+                    if not isinstance(lr, dict):
+                        continue
+                    for m in lr.get("matches") or []:
+                        mid = str(m.get("id") or "")
+                        if not mid or mid in seen_ids:
+                            continue
+                        if date:
+                            utc_t = str((m.get("status") or {}).get("utcTime") or "")
+                            if not utc_t.startswith(date):
+                                continue
+                        if live_only and not (m.get("status") or {}).get("live"):
+                            continue
+                        seen_ids.add(mid)
+                        matches.append(m)
             payload: Dict[str, Any] = {
                 "source": "winwin",
                 "leagues_count": len(leagues),
@@ -457,7 +495,7 @@ class WinWinProvider:
             seen_ids = set()
             if isinstance(raw, dict):
                 for m in raw.get("matches") or []:
-                    if isinstance(m, dict):
+                    if isinstance(m, dict) and m.get("id"):
                         nm = _normalize_match_obj(m, lid=norm_lid)
                         if nm["id"] not in seen_ids:
                             seen_ids.add(nm["id"])
@@ -467,7 +505,7 @@ class WinWinProvider:
                     for v in fx.values():
                         if isinstance(v, list):
                             for m in v:
-                                if isinstance(m, dict):
+                                if isinstance(m, dict) and m.get("id"):
                                     nm = _normalize_match_obj(m, lid=norm_lid)
                                     if nm["id"] not in seen_ids:
                                         seen_ids.add(nm["id"])
@@ -521,3 +559,37 @@ class WinWinProvider:
             if cached is not None:
                 return {**cached[1], "stale": True}
             raise
+
+    async def get_arabic_teams(self, query: str = "") -> Dict[str, Any]:
+        """Collects teams across priority Arabic leagues (cached) and filters by query."""
+        league_results = await asyncio.gather(
+            *(self.get_league_matches(lid) for lid in _PRIORITY_ARABIC_LEAGUES),
+            return_exceptions=True,
+        )
+        teams_by_id: Dict[str, Dict[str, Any]] = {}
+        for lr in league_results:
+            if not isinstance(lr, dict):
+                continue
+            lid = str(lr.get("league_id") or "")
+            for t in lr.get("teams") or []:
+                if not isinstance(t, dict):
+                    continue
+                tid = str(t.get("id") or "")
+                tname = str(t.get("name") or "").strip()
+                if not tid or not tname:
+                    continue
+                ww_id = tid if tid.startswith("ww_") else f"ww_{tid}"
+                if ww_id not in teams_by_id:
+                    teams_by_id[ww_id] = {
+                        "id": ww_id,
+                        "name": tname,
+                        "shortName": tname,
+                        "logo": t.get("logo") or None,
+                        "league_id": lid,
+                    }
+
+        q = _norm_team_name(query)
+        items = list(teams_by_id.values())
+        if q:
+            items = [t for t in items if q in _norm_team_name(t["name"])]
+        return {"source": "winwin", "count": len(items), "teams": items}

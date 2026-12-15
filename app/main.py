@@ -764,6 +764,15 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"WinWin team unavailable: {exc}") from exc
 
+    @app.get("/winwin/teams")
+    async def winwin_arabic_teams(q: str = Query(default="")) -> JSONResponse:
+        if state.winwin is None:
+            raise HTTPException(status_code=503, detail="WinWin provider not initialized")
+        try:
+            return JSONResponse(content=await state.winwin.get_arabic_teams(query=q))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"WinWin teams unavailable: {exc}") from exc
+
     @app.get("/standings/{league_id}")
     async def fotmob_standings(league_id: str) -> JSONResponse:
         if league_id.startswith("ww_") and state.winwin is not None:
