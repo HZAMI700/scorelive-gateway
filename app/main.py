@@ -755,6 +755,24 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"WinWin league matches unavailable: {exc}") from exc
 
+    @app.get("/winwin/league/{league_id}/extra")
+    async def winwin_league_extra(league_id: str) -> JSONResponse:
+        if state.winwin is None:
+            raise HTTPException(status_code=503, detail="WinWin provider not initialized")
+        try:
+            return JSONResponse(content=await state.winwin.get_league_scorers_and_news(league_id))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"WinWin league extra unavailable: {exc}") from exc
+
+    @app.get("/winwin/match/{match_id}")
+    async def winwin_match_summary(match_id: str, status: str = Query(default="ended")) -> JSONResponse:
+        if state.winwin is None:
+            raise HTTPException(status_code=503, detail="WinWin provider not initialized")
+        try:
+            return JSONResponse(content=await state.winwin.get_match_summary(match_id, status_hint=status))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"WinWin match unavailable: {exc}") from exc
+
     @app.get("/winwin/team/{team_id}")
     async def winwin_team(team_id: str) -> JSONResponse:
         if state.winwin is None:
@@ -790,6 +808,11 @@ def create_app(
 
     @app.get("/match/{match_id}")
     async def fotmob_match(match_id: str) -> JSONResponse:
+        if match_id.startswith("ww_") and state.winwin is not None:
+            try:
+                return JSONResponse(content=await state.winwin.get_match_summary(match_id))
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=f"WinWin match unavailable: {exc}") from exc
         if state.fotmob is None:
             raise HTTPException(status_code=503, detail="FotMob provider not initialized")
         try:

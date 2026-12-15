@@ -10,29 +10,42 @@ import httpx
 
 logger = logging.getLogger("scorelive.winwin")
 
+WINWIN_SITE = "https://www.winwin.com"
 WINWIN_MATCHES_URL = (
-    "https://www.winwin.com/api/component_data/match_landing_section/82053"
+    f"{WINWIN_SITE}/api/component_data/match_landing_section/82053"
     "?path=%2Fmatches&endpoint_no=1&v=01"
 )
 WINWIN_LEAGUE_RESULTS_URL = (
-    "https://www.winwin.com/api/component_data/league_results/54092"
+    f"{WINWIN_SITE}/api/component_data/league_results/54092"
     "?path=%2Fleagues%2F%3Aid&id={league_id}&v=01"
 )
 WINWIN_LEAGUE_MATCHES_URL = (
-    "https://www.winwin.com/api/component_data/league_matches_results/53929"
+    f"{WINWIN_SITE}/api/component_data/league_matches_results/53929"
     "?path=%2Fleagues%2F%3Aid&id={league_id}&v=01"
 )
+WINWIN_LEAGUE_SUMMARY_URL = (
+    f"{WINWIN_SITE}/api/component_data/leagues_summary_section/82033"
+    "?path=%2Fleagues%2F%3Aid&id={league_id}&v=01"
+)
+WINWIN_LEAGUE_SCORERS_URL = (
+    f"{WINWIN_SITE}/api/component_data/leagues_summary_section/82033"
+    "?path=%2Fleagues%2F%3Aid&id={league_id}&endpoint_no=4&v=01"
+)
 WINWIN_TEAM_SUMMARY_URL = (
-    "https://www.winwin.com/api/component_data/teams_summary_section/53963"
+    f"{WINWIN_SITE}/api/component_data/teams_summary_section/53963"
     "?path=%2Fteams%2F%3Aid&id={team_id}&v=01"
 )
 WINWIN_TEAM_MATCHES_URL = (
-    "https://www.winwin.com/api/component_data/teams_summary_section/53963"
+    f"{WINWIN_SITE}/api/component_data/teams_summary_section/53963"
     "?path=%2Fteams%2F%3Aid&id={team_id}&endpoint_no=2&v=01"
 )
 WINWIN_TEAM_LEAGUES_URL = (
-    "https://www.winwin.com/api/component_data/current_leagues_section/54064"
+    f"{WINWIN_SITE}/api/component_data/current_leagues_section/54064"
     "?path=%2Fteams%2F%3Aid&id={team_id}&v=01"
+)
+WINWIN_MATCH_SUMMARY_URL = (
+    f"{WINWIN_SITE}/api/component_data/match_summary_section/53753"
+    "?path=%2Fmatches%2F%3Aid%2Fsummary&id={match_id}&status={status}"
 )
 
 _ARABIC_LEAGUE_KEYWORDS = (
@@ -115,7 +128,52 @@ def _safe_int(val: Any, default: int = 0) -> int:
     try:
         return int(val)
     except (TypeError, ValueError):
-        return default
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+
+def _full_url(link: Any) -> Optional[str]:
+    if not isinstance(link, str) or not link.strip():
+        return None
+    s = link.strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        return s
+    return f"{WINWIN_SITE}{s if s.startswith('/') else '/' + s}"
+
+
+def _parse_articles(raw_articles: Any) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not isinstance(raw_articles, list):
+        return out
+    for a in raw_articles:
+        if not isinstance(a, dict):
+            continue
+        title = str(a.get("title") or "").strip()
+        if not title:
+            continue
+        img = (
+            a.get("image")
+            or a.get("thumbnail")
+            or a.get("img")
+            or a.get("logo")
+            or a.get("coverImage")
+        )
+        if isinstance(img, dict):
+            img = img.get("url") or img.get("src")
+        out.append(
+            {
+                "id": f"ww_art_{a.get('id') or len(out)}",
+                "title": title,
+                "subtitle": str(a.get("lead") or a.get("summary") or "").strip() or None,
+                "url": _full_url(a.get("link")),
+                "imageUrl": str(img) if img else None,
+                "source": "winwin.com",
+                "publishedAt": a.get("publishDate") or a.get("date") or a.get("createdAt"),
+            }
+        )
+    return out
 
 
 def _parse_status(m: Dict[str, Any]) -> Dict[str, Any]:
@@ -183,6 +241,7 @@ def _normalize_match_obj(
         "leagueName": eff_lname,
         "leagueLogo": eff_llogo,
         "is_arabic_league": eff_ar,
+        "round": m.get("round") or m.get("roundName") or m.get("gameWeek"),
         "home": {
             "id": f"ww_{t1_id}" if t1_id else "",
             "name": str(t1.get("name") or "").strip(),
@@ -200,6 +259,142 @@ def _normalize_match_obj(
         "status": st,
         "stadium": m.get("stadium") or None,
         "channels": m.get("matchChannels") or [],
+    }
+
+
+def _normalize_lineup_player(p: Dict[str, Any], role: str) -> Dict[str, Any]:
+    pid = str(p.get("playerId") or p.get("id") or "")
+    name = str(p.get("playerName") or p.get("name") or p.get("nickname") or "").strip()
+    return {
+        "id": f"ww_p_{pid}" if pid else "",
+        "winwin_id": pid,
+        "name": name,
+        "number": _safe_int(p.get("playerNumber") or p.get("shirtNumber"), 0),
+        "position": role,
+        "photoUrl": p.get("playerLogo") or p.get("logo") or None,
+        "nationality": p.get("nationality") or None,
+        "age": _safe_int(p.get("age"), 0) or None,
+        "marketValue": str(p.get("marketValue") or "").strip() or None,
+        "rating": p.get("winwinRating"),
+        "isCaptain": p.get("isCaptain") is True,
+    }
+
+
+def _parse_team_lineup(raw_team_lineup: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_team_lineup, dict):
+        return None
+    formation_obj = raw_team_lineup.get("formation")
+    if not isinstance(formation_obj, dict):
+        return None
+    starters: List[Dict[str, Any]] = []
+    gk = formation_obj.get("goalkeeper")
+    if isinstance(gk, dict):
+        starters.append(_normalize_lineup_player(gk, "GK"))
+    defenders = formation_obj.get("defenders") or []
+    midfielders = formation_obj.get("midfielders") or []
+    forwards = formation_obj.get("forwards") or []
+    for p in defenders:
+        if isinstance(p, dict):
+            starters.append(_normalize_lineup_player(p, "DEF"))
+    for p in midfielders:
+        if isinstance(p, dict):
+            starters.append(_normalize_lineup_player(p, "MID"))
+    for p in forwards:
+        if isinstance(p, dict):
+            starters.append(_normalize_lineup_player(p, "FWD"))
+
+    subs: List[Dict[str, Any]] = []
+    for p in raw_team_lineup.get("substitutes") or []:
+        if isinstance(p, dict):
+            subs.append(_normalize_lineup_player(p, "SUB"))
+
+    counts = []
+    if len(defenders) > 0:
+        counts.append(str(len(defenders)))
+    if len(midfielders) > 0:
+        counts.append(str(len(midfielders)))
+    if len(forwards) > 0:
+        counts.append(str(len(forwards)))
+    formation_str = "-".join(counts) if counts else str(raw_team_lineup.get("lineCounts") or "4-3-3")
+
+    coach_obj = raw_team_lineup.get("coach")
+    coach_name = None
+    coach_photo = None
+    if isinstance(coach_obj, dict):
+        coach_name = str(coach_obj.get("playerName") or coach_obj.get("name") or "").strip() or None
+        coach_photo = coach_obj.get("playerLogo") or None
+
+    return {
+        "formation": formation_str,
+        "coachName": coach_name,
+        "coachPhotoUrl": coach_photo,
+        "starters": starters,
+        "substitutes": subs,
+    }
+
+
+def parse_winwin_match_summary(raw: Any, match_id: str) -> Dict[str, Any]:
+    """Parse WinWin match_summary_section/53753 into normalized events, stats, lineups, and news."""
+    norm_mid = _strip_ww_prefix(match_id)
+    if not isinstance(raw, dict):
+        return {"source": "winwin", "match_id": f"ww_{norm_mid}"}
+
+    match_obj = raw.get("match") if isinstance(raw.get("match"), dict) else {}
+    norm_match = _normalize_match_obj(match_obj) if match_obj else {}
+
+    events_out: List[Dict[str, Any]] = []
+    for grp in raw.get("keyEvents") or []:
+        if not isinstance(grp, dict):
+            continue
+        for ev in grp.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "").strip()
+            pid = str(ev.get("playerId") or "")
+            events_out.append(
+                {
+                    "type": ev_type,
+                    "minute": _safe_int(ev.get("time"), 0),
+                    "timeLabel": str(ev.get("timeLabel") or ev.get("time") or ""),
+                    "teamSide": "home" if ev.get("whichTeam") == "team1" else "away",
+                    "playerId": f"ww_p_{pid}" if pid else "",
+                    "playerName": str(ev.get("playerName") or "").strip(),
+                    "playerPhotoUrl": ev.get("playerLogo") or None,
+                    "assistPlayerName": str(ev.get("assistPlayerName") or "").strip() or None,
+                }
+            )
+
+    stats_out: List[Dict[str, Any]] = []
+    for st in raw.get("matchStatItems") or []:
+        if not isinstance(st, dict):
+            continue
+        title = str(st.get("title") or "").strip()
+        if not title:
+            continue
+        stats_out.append(
+            {
+                "label": title,
+                "home": st.get("team1Stat"),
+                "away": st.get("team2Stat"),
+                "isPercentage": st.get("isPercentage") is True,
+            }
+        )
+
+    raw_lineups = raw.get("matchLineups") if isinstance(raw.get("matchLineups"), dict) else {}
+    home_lineup = _parse_team_lineup(raw_lineups.get("team1Lineup"))
+    away_lineup = _parse_team_lineup(raw_lineups.get("team2Lineup"))
+
+    news_out = _parse_articles(raw.get("relatedArticles"))
+
+    return {
+        "source": "winwin",
+        "match_id": f"ww_{norm_mid}",
+        "match": norm_match,
+        "events": events_out,
+        "stats": stats_out,
+        "homeLineup": home_lineup,
+        "awayLineup": away_lineup,
+        "news": news_out,
     }
 
 
@@ -321,6 +516,7 @@ def parse_winwin_standings(raw: Any, league_id: str) -> Dict[str, Any]:
         "data": {
             "league_id": f"ww_{norm_lid}",
             "seasons": raw.get("seasons") or [],
+            "standingIndicators": raw.get("standingIndicators") or [],
             "standings": rows_flat,
             "groups": groups_out,
         },
@@ -357,11 +553,13 @@ def merge_winwin_into_live(
 
 
 class WinWinProvider:
-    """Async lightweight scraper for WinWin.com (141 leagues, standings, fixtures, teams, no Cloudflare)."""
+    """Async lightweight scraper for WinWin.com (141 leagues, standings, fixtures, match details, scorers, news, teams)."""
 
     TTL_MATCHES = 30.0
+    TTL_MATCH_DETAIL = 25.0
     TTL_STANDINGS = 900.0
     TTL_TEAM = 1800.0
+    TTL_NEWS = 600.0
 
     def __init__(self, timeout: float = 12.0) -> None:
         self._timeout = timeout
@@ -425,8 +623,6 @@ class WinWinProvider:
                 date_filter=date,
             )
             if arabic_only:
-                # Supplement with league_matches_results for priority Arabic & CAF/AFC leagues
-                # because match_landing_section often omits upcoming/regional Arabic fixtures.
                 league_tasks = [
                     self.get_league_matches(lid) for lid in _PRIORITY_ARABIC_LEAGUES
                 ]
@@ -458,6 +654,40 @@ class WinWinProvider:
             return payload
         except Exception as exc:
             logger.warning("WinWin fetch failed (%s); checking stale cache", exc)
+            if cached is not None:
+                return {**cached[1], "stale": True}
+            raise
+
+    async def get_match_summary(self, match_id: str, status_hint: str = "ended") -> Dict[str, Any]:
+        norm_mid = _strip_ww_prefix(match_id)
+        cache_key = f"ww_match:{norm_mid}"
+        now = time.monotonic()
+        cached = self._cache.get(cache_key)
+        if cached is not None and now <= cached[0]:
+            return cached[1]
+
+        try:
+            raw = None
+            for st in (status_hint, "live", "ended", "upcoming"):
+                try:
+                    cand = await self._get_json(
+                        WINWIN_MATCH_SUMMARY_URL.format(match_id=norm_mid, status=st)
+                    )
+                    if isinstance(cand, dict) and (
+                        cand.get("match") or cand.get("matchLineups") or cand.get("keyEvents")
+                    ):
+                        raw = cand
+                        break
+                except Exception:
+                    continue
+            if raw is None:
+                raw = {}
+            payload = parse_winwin_match_summary(raw, norm_mid)
+            ttl = 15.0 if ((payload.get("match") or {}).get("status") or {}).get("live") else self.TTL_MATCH_DETAIL
+            self._cache[cache_key] = (now + ttl, payload)
+            return payload
+        except Exception as exc:
+            logger.warning("WinWin match summary failed for %s (%s)", norm_mid, exc)
             if cached is not None:
                 return {**cached[1], "stale": True}
             raise
@@ -514,6 +744,7 @@ class WinWinProvider:
                 "source": "winwin",
                 "league_id": f"ww_{norm_lid}",
                 "count": len(matches),
+                "rounds": raw.get("rounds") if isinstance(raw, dict) else [],
                 "teams": raw.get("teams") if isinstance(raw, dict) else [],
                 "matches": matches,
             }
@@ -521,6 +752,68 @@ class WinWinProvider:
             return payload
         except Exception as exc:
             logger.warning("WinWin league matches failed for %s (%s)", norm_lid, exc)
+            if cached is not None:
+                return {**cached[1], "stale": True}
+            raise
+
+    async def get_league_scorers_and_news(self, league_id: str) -> Dict[str, Any]:
+        norm_lid = _strip_ww_prefix(league_id)
+        cache_key = f"ww_league_extra:{norm_lid}"
+        now = time.monotonic()
+        cached = self._cache.get(cache_key)
+        if cached is not None and now <= cached[0]:
+            return cached[1]
+
+        try:
+            scorers_raw, summary_raw = await asyncio.gather(
+                self._get_json(WINWIN_LEAGUE_SCORERS_URL.format(league_id=norm_lid)),
+                self._get_json(WINWIN_LEAGUE_SUMMARY_URL.format(league_id=norm_lid)),
+                return_exceptions=True,
+            )
+            items = []
+            if isinstance(scorers_raw, dict):
+                tps = scorers_raw.get("topPlayerStats") or {}
+                for cat in tps.get("items") or []:
+                    if not isinstance(cat, dict):
+                        continue
+                    cat_key = str(cat.get("key") or "")
+                    players_out = []
+                    for p in cat.get("players") or []:
+                        if not isinstance(p, dict):
+                            continue
+                        pid = str(p.get("id") or "")
+                        players_out.append(
+                            {
+                                "id": f"ww_p_{pid}" if pid else "",
+                                "name": str(p.get("name") or "").strip(),
+                                "photoUrl": p.get("playerLogo") or None,
+                                "teamLogo": p.get("teamLogo") or None,
+                                "teamName": str(p.get("teamName") or "").strip(),
+                                "value": _safe_int(p.get("value"), 0),
+                                "nationality": p.get("nationality"),
+                                "position": p.get("position"),
+                            }
+                        )
+                    items.append(
+                        {
+                            "key": cat_key,
+                            "title": str(cat.get("title") or "").strip(),
+                            "players": players_out,
+                        }
+                    )
+            news = _parse_articles(
+                summary_raw.get("relatedArticles") if isinstance(summary_raw, dict) else []
+            )
+            payload = {
+                "source": "winwin",
+                "league_id": f"ww_{norm_lid}",
+                "stats": items,
+                "news": news,
+            }
+            self._cache[cache_key] = (now + self.TTL_NEWS, payload)
+            return payload
+        except Exception as exc:
+            logger.warning("WinWin league extra failed for %s (%s)", norm_lid, exc)
             if cached is not None:
                 return {**cached[1], "stale": True}
             raise
@@ -543,12 +836,16 @@ class WinWinProvider:
             matches: List[Dict[str, Any]] = []
             if isinstance(raw_matches, list):
                 for m in raw_matches:
-                    if isinstance(m, dict):
+                    if isinstance(m, dict) and m.get("id"):
                         matches.append(_normalize_match_obj(m))
+            sum_dict = summary if isinstance(summary, dict) else {}
+            news = _parse_articles(sum_dict.get("relatedArticles"))
             payload = {
                 "source": "winwin",
                 "team_id": f"ww_{norm_tid}",
-                "summary": summary if isinstance(summary, dict) else {},
+                "summary": sum_dict,
+                "news": news,
+                "bestPlayers": sum_dict.get("bestPlayersData") or [],
                 "leagues": raw_leagues if isinstance(raw_leagues, list) else [],
                 "matches": matches,
             }

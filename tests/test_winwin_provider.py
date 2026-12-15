@@ -6,6 +6,7 @@ from app.main import GatewaySettings, create_app
 from app.winwin_provider import (
     WinWinProvider,
     merge_winwin_into_live,
+    parse_winwin_match_summary,
     parse_winwin_payload,
     parse_winwin_standings,
 )
@@ -196,3 +197,37 @@ def test_parse_winwin_standings():
     assert rows[0]["team_id"] == "ww_7924"
     assert rows[0]["pts"] == 21
     assert rows[0]["form"] == "DWLWW"
+
+
+def test_parse_winwin_match_summary():
+    raw = {
+        "match": {"id": 3298021, "status": "ended", "team1Score": 1, "team2Score": 6},
+        "keyEvents": [
+            {
+                "title": "الشوط الثاني",
+                "events": [
+                    {"type": "playerIn", "time": 82, "whichTeam": "team1", "playerId": 10, "playerName": "لاعب 1"},
+                    {"type": "goal", "time": 88, "whichTeam": "team2", "playerId": 20, "playerName": "لاعب 2"},
+                ],
+            }
+        ],
+        "matchStatItems": [{"title": "الاستحواذ", "team1Stat": 36.4, "team2Stat": 63.6, "isPercentage": True}],
+        "matchLineups": {
+            "team1Lineup": {
+                "formation": {
+                    "goalkeeper": {"playerId": 1, "playerName": "حارس", "playerNumber": 1, "playerLogo": "https://a/1.png", "winwinRating": 6.5},
+                    "defenders": [],
+                    "midfielders": [],
+                    "forwards": [],
+                },
+                "substitutes": [{"playerId": 2, "playerName": "بديل", "playerNumber": 12}],
+            }
+        },
+        "relatedArticles": [{"id": 99, "title": "خبر تجريبي", "link": "/news/99"}],
+    }
+    parsed = parse_winwin_match_summary(raw, "ww_3298021")
+    assert len(parsed["events"]) == 2
+    assert parsed["events"][0]["type"] == "playerIn"
+    assert len(parsed["stats"]) == 1
+    assert parsed["homeLineup"]["starters"][0]["photoUrl"] == "https://a/1.png"
+    assert parsed["news"][0]["url"] == "https://www.winwin.com/news/99"
