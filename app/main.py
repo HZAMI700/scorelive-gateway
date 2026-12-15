@@ -18,6 +18,7 @@ from app.config import GatewaySettings
 from app.espn_provider import EspnProvider
 from app.fotmob_provider import FotMobLiveProvider
 from app.security import verify_sofascore_signature
+from app.winwin_provider import WinWinProvider, merge_winwin_into_live
 
 logger = logging.getLogger("scorelive.gateway")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -40,6 +41,7 @@ class GatewayState:
         self.espn_client: Optional[httpx.AsyncClient] = espn_client
         self.espn: Optional[EspnProvider] = None
         self.fotmob: Optional[FotMobLiveProvider] = None
+        self.winwin: Optional[WinWinProvider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._search_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
@@ -81,6 +83,8 @@ class GatewayState:
         )
         self.fotmob = FotMobLiveProvider(espn_provider=self.espn)
         await self.fotmob.start()
+        self.winwin = WinWinProvider()
+        await self.winwin.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -100,6 +104,8 @@ class GatewayState:
             await self.espn_client.aclose()
         if self.fotmob is not None:
             await self.fotmob.close()
+        if self.winwin is not None:
+            await self.winwin.close()
 
     async def _poll_espn_live_loop(self) -> None:
         """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
@@ -691,13 +697,45 @@ def create_app(
 
     @app.get("/live")
     async def fotmob_live() -> JSONResponse:
-        if state.fotmob is None:
-            raise HTTPException(status_code=503, detail="FotMob provider not initialized")
+        if state.fotmob is None and state.winwin is None:
+            raise HTTPException(status_code=503, detail="Live providers not initialized")
+        fm_task = (
+            state.fotmob.get_live()
+            if state.fotmob is not None
+            else asyncio.sleep(0, result=None)
+        )
+        ww_task = (
+            state.winwin.get_matches(live_only=True)
+            if state.winwin is not None
+            else asyncio.sleep(0, result=None)
+        )
+        fm_res, ww_res = await asyncio.gather(fm_task, ww_task, return_exceptions=True)
+        if isinstance(fm_res, Exception) and isinstance(ww_res, Exception):
+            raise HTTPException(status_code=503, detail=f"Live data unavailable: {fm_res}")
+        matches: List[Dict[str, Any]] = []
+        if isinstance(fm_res, dict):
+            matches.extend(fm_res.get("matches") or [])
+        if isinstance(ww_res, dict):
+            matches = merge_winwin_into_live(matches, ww_res.get("matches") or [])
+        return JSONResponse(content={"count": len(matches), "matches": matches})
+
+    @app.get("/winwin/matches")
+    async def winwin_matches(
+        arabic_only: bool = Query(default=False),
+        live_only: bool = Query(default=False),
+        date: Optional[str] = Query(default=None),
+    ) -> JSONResponse:
+        if state.winwin is None:
+            raise HTTPException(status_code=503, detail="WinWin provider not initialized")
         try:
-            payload = await state.fotmob.get_live()
+            payload = await state.winwin.get_matches(
+                date=date,
+                arabic_only=arabic_only,
+                live_only=live_only,
+            )
             return JSONResponse(content=payload)
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Live data unavailable: {exc}") from exc
+            raise HTTPException(status_code=503, detail=f"WinWin data unavailable: {exc}") from exc
 
     @app.get("/standings/{league_id}")
     async def fotmob_standings(league_id: str) -> JSONResponse:

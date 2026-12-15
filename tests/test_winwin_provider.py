@@ -1,0 +1,145 @@
+import asyncio
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import GatewaySettings, create_app
+from app.winwin_provider import (
+    WinWinProvider,
+    merge_winwin_into_live,
+    parse_winwin_payload,
+)
+
+
+SAMPLE_WINWIN_PAYLOAD = [
+    {
+        "league": {
+            "id": 2980,
+            "name": "دوري روشن السعودي",
+            "logo": "https://assets.winwin.com/saudi.png",
+            "link": "/كرة-قدم/الدوريات/الدوري-السعودي",
+        },
+        "matches": [
+            {
+                "id": 9001,
+                "status": "live",
+                "period": "2h",
+                "minuteTotal": 67,
+                "minuteLabel": "67'",
+                "team1Score": 2,
+                "team2Score": 1,
+                "kickoffTime": "18:00:00",
+                "date": "2026-04-20",
+                "stadium": "المملكة أرينا",
+                "matchChannels": ["SSC 1"],
+                "team1": {"id": 101, "name": "الهلال", "shortName": "الهلال", "logo": "https://assets.winwin.com/hilal.png"},
+                "team2": {"id": 102, "name": "النصر", "shortName": "النصر", "logo": "https://assets.winwin.com/nassr.png"},
+            },
+            {
+                "id": 9002,
+                "status": "ended",
+                "team1Score": 1,
+                "team2Score": 0,
+                "kickoffTime": "15:00:00",
+                "date": "2026-04-20",
+                "team1": {"id": 103, "name": "الاتحاد", "shortName": "الاتحاد"},
+                "team2": {"id": 104, "name": "الأهلي", "shortName": "الأهلي"},
+            },
+        ],
+    },
+    {
+        "league": {
+            "id": 2144,
+            "name": "دوري أبطال أوروبا للشباب",
+            "logo": "https://assets.winwin.com/uyl.png",
+            "link": "/uyl",
+        },
+        "matches": [
+            {
+                "id": 9003,
+                "status": "live",
+                "minuteLabel": "22'",
+                "team1Score": 0,
+                "team2Score": 0,
+                "team1": {"id": 201, "name": "Barcelona U19"},
+                "team2": {"id": 202, "name": "Arsenal U19"},
+            }
+        ],
+    },
+]
+
+
+def test_parse_winwin_payload_filters():
+    leagues, matches = parse_winwin_payload(SAMPLE_WINWIN_PAYLOAD)
+    assert len(leagues) == 2
+    assert len(matches) == 3
+
+    ar_leagues, ar_matches = parse_winwin_payload(SAMPLE_WINWIN_PAYLOAD, arabic_only=True)
+    assert len(ar_leagues) == 1
+    assert ar_leagues[0]["winwin_id"] == "2980"
+    assert len(ar_matches) == 2
+
+    _, live_matches = parse_winwin_payload(SAMPLE_WINWIN_PAYLOAD, arabic_only=True, live_only=True)
+    assert len(live_matches) == 1
+    m = live_matches[0]
+    assert m["id"] == "ww_9001"
+    assert m["status"]["live"] is True
+    assert m["status"]["started"] is True
+    assert m["status"]["finished"] is False
+    assert m["status"]["minute"] == "67'"
+    assert m["home"]["score"] == 2
+    assert m["away"]["score"] == 1
+    assert m["stadium"] == "المملكة أرينا"
+
+
+def test_merge_winwin_into_live_deduplicates():
+    existing = [
+        {"id": "ss_1", "home": {"name": "الهلال"}, "away": {"name": "النصر"}},
+    ]
+    _, ww_matches = parse_winwin_payload(SAMPLE_WINWIN_PAYLOAD, live_only=True)
+    merged = merge_winwin_into_live(existing, ww_matches)
+    assert len(merged) == 2
+    assert merged[0]["id"] == "ss_1"
+    assert merged[1]["id"] == "ww_9003"
+
+
+def test_winwin_provider_cache_and_stale(monkeypatch):
+    provider = WinWinProvider()
+    calls = {"n": 0}
+
+    async def fake_fetch(date=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return SAMPLE_WINWIN_PAYLOAD
+        raise RuntimeError("upstream down")
+
+    monkeypatch.setattr(provider, "_fetch_raw", fake_fetch)
+
+    async def _run():
+        res1 = await provider.get_matches(arabic_only=True)
+        assert res1["count"] == 2
+        res2 = await provider.get_matches(arabic_only=True)
+        assert res2["count"] == 2
+        assert calls["n"] == 1
+
+        for k, (exp, payload) in list(provider._cache.items()):
+            provider._cache[k] = (0.0, payload)
+        res3 = await provider.get_matches(arabic_only=True)
+        assert res3["stale"] is True
+        assert res3["count"] == 2
+
+    asyncio.run(_run())
+
+
+def test_winwin_endpoint_in_app(monkeypatch):
+    app = create_app(GatewaySettings(data_provider="espn"))
+    with TestClient(app) as client:
+        async def fake_fetch(date=None):
+            return SAMPLE_WINWIN_PAYLOAD
+
+        monkeypatch.setattr(app.state.gateway.winwin, "_fetch_raw", fake_fetch)
+        r = client.get("/winwin/matches?arabic_only=true&live_only=true")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["source"] == "winwin"
+        assert body["count"] == 1
+        assert body["matches"][0]["home"]["name"] == "الهلال"
