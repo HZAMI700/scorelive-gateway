@@ -7,6 +7,7 @@ from app.winwin_provider import (
     WinWinProvider,
     merge_winwin_into_live,
     parse_winwin_payload,
+    parse_winwin_standings,
 )
 
 
@@ -143,3 +144,47 @@ def test_winwin_endpoint_in_app(monkeypatch):
         assert body["source"] == "winwin"
         assert body["count"] == 1
         assert body["matches"][0]["home"]["name"] == "الهلال"
+
+
+def test_parse_winwin_standings():
+    raw = {
+        "seasons": [{"id": 1, "name": "2026/2027"}],
+        "resultsList": [
+            {
+                "id": 86817,
+                "title": "الدوري التونسي 2026/2027",
+                "groups": [
+                    {
+                        "id": 398281,
+                        "title": "",
+                        "teams": [
+                            {
+                                "teamId": 7924,
+                                "rank": 1,
+                                "name": "الاتحاد الرياضي ببنقردان",
+                                "logo": "https://assets.winwin.com/ben.png",
+                                "played": 10,
+                                "wins": 6,
+                                "draws": 3,
+                                "losses": 1,
+                                "goalsFor": 16,
+                                "goalsAgainst": 8,
+                                "goalDifference": 8,
+                                "points": 21,
+                                "form": "DWLWW",
+                                "standingStatus": {"key": "caf_cl", "color": "#22c55e"},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    parsed = parse_winwin_standings(raw, "ww_3266")
+    assert parsed["source"] == "winwin"
+    assert parsed["data"]["league_id"] == "ww_3266"
+    rows = parsed["data"]["standings"]
+    assert len(rows) == 1
+    assert rows[0]["team_id"] == "ww_7924"
+    assert rows[0]["pts"] == 21
+    assert rows[0]["form"] == "DWLWW"
