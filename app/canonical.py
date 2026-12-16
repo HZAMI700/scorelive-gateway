@@ -35,8 +35,8 @@ CANONICAL_LEAGUES: tuple[CanonicalLeagueEntry, ...] = (
     CanonicalLeagueEntry("524", "irq.1", "2353", "Iraq Stars League", "دوري نجوم العراق", "Iraq"),
     CanonicalLeagueEntry("ss_929", "jor.1", "2419", "Jordan Pro League", "الدوري الأردني للمحترفين", "Jordan"),
     CanonicalLeagueEntry("538", "uae.1", "3354", "UAE Pro League", "الدوري الإماراتي للمحترفين", "UAE"),
-    CanonicalLeagueEntry("535", "qat.1", "2781", "Qatar Stars League", "دوري نجوم قطر", "Qatar"),
-    CanonicalLeagueEntry("529", "kuw.1", "2459", "Kuwait Premier League", "الدوري الكويتي", "Kuwait"),
+    CanonicalLeagueEntry("535", "qat.1", "2881", "Qatar Stars League", "دوري نجوم قطر", "Qatar"),
+    CanonicalLeagueEntry("529", "kuw.1", "2452", "Kuwait Premier League", "الدوري الكويتي", "Kuwait"),
     CanonicalLeagueEntry("526", "caf.champions", "1286", "CAF Champions League", "دوري أبطال إفريقيا", "Africa"),
     CanonicalLeagueEntry("525", "afc.champions", "1528", "AFC Champions League Elite", "دوري أبطال آسيا للنخبة", "Asia"),
     # European top competitions (WinWin deep player/team stats enrichment in English)

@@ -880,13 +880,18 @@ def create_app(
         canon = lookup_canonical_league(league_id)
         if (league_id.startswith("ww_") or (canon and canon.is_arabic and canon.winwin_id)) and state.winwin is not None:
             try:
-                return JSONResponse(content=await state.winwin.get_standings(league_id))
+                ww_payload = await state.winwin.get_standings(league_id)
+                if (ww_payload.get("data") or {}).get("standings"):
+                    return JSONResponse(content=ww_payload)
             except Exception as exc:
-                raise HTTPException(status_code=503, detail=f"WinWin standings unavailable: {exc}") from exc
+                logger.warning("WinWin standings fallback for %s (%s)", league_id, exc)
+                if league_id.startswith("ww_") and canon is None:
+                    raise HTTPException(status_code=503, detail=f"WinWin standings unavailable: {exc}") from exc
         if state.fotmob is None:
             raise HTTPException(status_code=503, detail="FotMob provider not initialized")
         try:
-            payload = await state.fotmob.get_standings(league_id)
+            target_id = canon.canonical_id if canon else league_id
+            payload = await state.fotmob.get_standings(target_id)
             return JSONResponse(content=payload)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Standings unavailable: {exc}") from exc

@@ -108,6 +108,8 @@ _PRIORITY_ARABIC_LEAGUES = (
     "1429",    # الدوري الجزائري للمحترفين
     "2353",    # دوري نجوم العراق
     "2419",    # الدوري الأردني للمحترفين
+    "2881",    # دوري نجوم قطر
+    "2452",    # الدوري الكويتي
     "3354",    # الدوري الإماراتي للمحترفين
     "1286",    # دوري أبطال أفريقيا
     "1528",    # دوري أبطال آسيا للنخبة
@@ -776,13 +778,34 @@ class WinWinProvider:
                             for m in v:
                                 _ingest_match(m)
 
-            # For group+knockout tournaments (CAF CL 1286, UCL 2001), also pull knockout round fixtures
+            # Fetch knockout rounds (for CAF/UCL) AND nearby 4 rounds around the selected round
+            # so domestic leagues return both recent results AND upcoming fixtures across multiple dates!
             ko_keywords = ("16", "ربع", "نصف", "نهائي", "quarter", "semi", "final", "play-off", "دور ال")
-            ko_rounds = [
-                r for r in (rounds_raw or [])
-                if isinstance(r, dict) and any(k in str(r.get("title") or "").lower() for k in ko_keywords)
-            ]
-            if ko_rounds:
+            rounds_list = [r for r in (rounds_raw or []) if isinstance(r, dict) and r.get("id")]
+            extra_rounds: List[Dict[str, Any]] = []
+            seen_rids = set()
+
+            for r in rounds_list:
+                if any(k in str(r.get("title") or "").lower() for k in ko_keywords):
+                    if r["id"] not in seen_rids:
+                        seen_rids.add(r["id"])
+                        extra_rounds.append(r)
+
+            sel_idx = next((i for i, r in enumerate(rounds_list) if r.get("selected")), -1)
+            if sel_idx < 0 and rounds_list:
+                sel_idx = len(rounds_list) // 2
+            if sel_idx >= 0:
+                start_i = max(0, sel_idx - 2)
+                end_i = min(len(rounds_list), sel_idx + 3)
+                for i in range(start_i, end_i):
+                    if i == sel_idx:
+                        continue
+                    r = rounds_list[i]
+                    if r["id"] not in seen_rids:
+                        seen_rids.add(r["id"])
+                        extra_rounds.append(r)
+
+            if extra_rounds:
                 async def _fetch_round(r_obj: Dict[str, Any]) -> Tuple[str, Any]:
                     rid = r_obj.get("id")
                     rtitle = str(r_obj.get("title") or "")
@@ -794,7 +817,7 @@ class WinWinProvider:
                     except Exception:
                         return rtitle, None
 
-                round_results = await asyncio.gather(*(_fetch_round(r) for r in ko_rounds[-5:]))
+                round_results = await asyncio.gather(*(_fetch_round(r) for r in extra_rounds[:6]))
                 for rtitle, rj in round_results:
                     if isinstance(rj, dict):
                         for m in rj.get("matches") or []:
