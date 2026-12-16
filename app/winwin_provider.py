@@ -8,6 +8,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from app.canonical import (
+    canonical_team_key,
+    lookup_canonical_league,
+    resolve_canonical_league_id,
+    resolve_winwin_league_id,
+)
+
 logger = logging.getLogger("scorelive.winwin")
 
 WINWIN_SITE = "https://www.winwin.com"
@@ -42,6 +49,10 @@ WINWIN_TEAM_MATCHES_URL = (
 WINWIN_TEAM_LEAGUES_URL = (
     f"{WINWIN_SITE}/api/component_data/current_leagues_section/54064"
     "?path=%2Fteams%2F%3Aid&id={team_id}&v=01"
+)
+WINWIN_TEAM_PLAYERS_URL = (
+    f"{WINWIN_SITE}/api/component_data/subpage_players/53991"
+    "?path=%2Fteams%2F%3Aid%2Fplayers&id={team_id}&v=01"
 )
 WINWIN_MATCH_SUMMARY_URL = (
     f"{WINWIN_SITE}/api/component_data/match_summary_section/53753"
@@ -693,7 +704,8 @@ class WinWinProvider:
             raise
 
     async def get_standings(self, league_id: str) -> Dict[str, Any]:
-        norm_lid = _strip_ww_prefix(league_id)
+        norm_lid = resolve_winwin_league_id(league_id)
+        canonical_lid = resolve_canonical_league_id(norm_lid)
         cache_key = f"ww_standings:{norm_lid}"
         now = time.monotonic()
         cached = self._cache.get(cache_key)
@@ -703,6 +715,9 @@ class WinWinProvider:
         try:
             raw = await self._get_json(WINWIN_LEAGUE_RESULTS_URL.format(league_id=norm_lid))
             payload = parse_winwin_standings(raw, norm_lid)
+            payload["canonical_id"] = canonical_lid
+            if isinstance(payload.get("data"), dict):
+                payload["data"]["canonical_id"] = canonical_lid
             self._cache[cache_key] = (now + self.TTL_STANDINGS, payload)
             return payload
         except Exception as exc:
@@ -712,7 +727,8 @@ class WinWinProvider:
             raise
 
     async def get_league_matches(self, league_id: str) -> Dict[str, Any]:
-        norm_lid = _strip_ww_prefix(league_id)
+        norm_lid = resolve_winwin_league_id(league_id)
+        canonical_lid = resolve_canonical_league_id(norm_lid)
         cache_key = f"ww_league_matches:{norm_lid}"
         now = time.monotonic()
         cached = self._cache.get(cache_key)
@@ -723,28 +739,58 @@ class WinWinProvider:
             raw = await self._get_json(WINWIN_LEAGUE_MATCHES_URL.format(league_id=norm_lid))
             matches: List[Dict[str, Any]] = []
             seen_ids = set()
+
+            def _ingest_match(m_obj: Any, fallback_round: Optional[str] = None) -> None:
+                if not isinstance(m_obj, dict) or not m_obj.get("id"):
+                    return
+                nm = _normalize_match_obj(m_obj, lid=norm_lid)
+                if fallback_round and not nm.get("round"):
+                    nm["round"] = fallback_round
+                if nm["id"] not in seen_ids:
+                    seen_ids.add(nm["id"])
+                    matches.append(nm)
+
+            rounds_raw = raw.get("rounds") if isinstance(raw, dict) else []
             if isinstance(raw, dict):
                 for m in raw.get("matches") or []:
-                    if isinstance(m, dict) and m.get("id"):
-                        nm = _normalize_match_obj(m, lid=norm_lid)
-                        if nm["id"] not in seen_ids:
-                            seen_ids.add(nm["id"])
-                            matches.append(nm)
+                    _ingest_match(m)
                 fx = raw.get("fixtures")
                 if isinstance(fx, dict):
                     for v in fx.values():
                         if isinstance(v, list):
                             for m in v:
-                                if isinstance(m, dict) and m.get("id"):
-                                    nm = _normalize_match_obj(m, lid=norm_lid)
-                                    if nm["id"] not in seen_ids:
-                                        seen_ids.add(nm["id"])
-                                        matches.append(nm)
+                                _ingest_match(m)
+
+            # For group+knockout tournaments (CAF CL 1286, UCL 2001), also pull knockout round fixtures
+            ko_keywords = ("16", "ربع", "نصف", "نهائي", "quarter", "semi", "final", "play-off", "دور ال")
+            ko_rounds = [
+                r for r in (rounds_raw or [])
+                if isinstance(r, dict) and any(k in str(r.get("title") or "").lower() for k in ko_keywords)
+            ]
+            if ko_rounds:
+                async def _fetch_round(r_obj: Dict[str, Any]) -> Tuple[str, Any]:
+                    rid = r_obj.get("id")
+                    rtitle = str(r_obj.get("title") or "")
+                    try:
+                        rj = await self._get_json(
+                            f"{WINWIN_LEAGUE_MATCHES_URL.format(league_id=norm_lid)}&round={rid}"
+                        )
+                        return rtitle, rj
+                    except Exception:
+                        return rtitle, None
+
+                round_results = await asyncio.gather(*(_fetch_round(r) for r in ko_rounds[-5:]))
+                for rtitle, rj in round_results:
+                    if isinstance(rj, dict):
+                        for m in rj.get("matches") or []:
+                            _ingest_match(m, fallback_round=rtitle)
+
             payload = {
                 "source": "winwin",
                 "league_id": f"ww_{norm_lid}",
+                "canonical_id": canonical_lid,
                 "count": len(matches),
-                "rounds": raw.get("rounds") if isinstance(raw, dict) else [],
+                "rounds": rounds_raw or [],
                 "teams": raw.get("teams") if isinstance(raw, dict) else [],
                 "matches": matches,
             }
@@ -757,7 +803,8 @@ class WinWinProvider:
             raise
 
     async def get_league_scorers_and_news(self, league_id: str) -> Dict[str, Any]:
-        norm_lid = _strip_ww_prefix(league_id)
+        norm_lid = resolve_winwin_league_id(league_id)
+        canonical_lid = resolve_canonical_league_id(norm_lid)
         cache_key = f"ww_league_extra:{norm_lid}"
         now = time.monotonic()
         cached = self._cache.get(cache_key)
@@ -827,10 +874,11 @@ class WinWinProvider:
             return cached[1]
 
         try:
-            summary, raw_matches, raw_leagues = await asyncio.gather(
+            summary, raw_matches, raw_leagues, raw_players = await asyncio.gather(
                 self._get_json(WINWIN_TEAM_SUMMARY_URL.format(team_id=norm_tid)),
                 self._get_json(WINWIN_TEAM_MATCHES_URL.format(team_id=norm_tid)),
                 self._get_json(WINWIN_TEAM_LEAGUES_URL.format(team_id=norm_tid)),
+                self._get_json(WINWIN_TEAM_PLAYERS_URL.format(team_id=norm_tid)),
                 return_exceptions=True,
             )
             matches: List[Dict[str, Any]] = []
@@ -840,6 +888,57 @@ class WinWinProvider:
                         matches.append(_normalize_match_obj(m))
             sum_dict = summary if isinstance(summary, dict) else {}
             news = _parse_articles(sum_dict.get("relatedArticles"))
+
+            def _map_pos(pos_raw: str) -> str:
+                p = pos_raw.strip().lower()
+                if "مدرب" in p or "coach" in p or "manager" in p:
+                    return "COACH"
+                if "حارس" in p or "goal" in p or p == "gk":
+                    return "GK"
+                if "دفاع" in p or "مدافع" in p or "def" in p or "back" in p:
+                    return "DEF"
+                if "وسط" in p or "mid" in p:
+                    return "MID"
+                if "هجوم" in p or "مهاجم" in p or "att" in p or "fwd" in p or "strik" in p:
+                    return "FWD"
+                return "MID"
+
+            coach_name = None
+            coach_photo = None
+            squad_out: List[Dict[str, Any]] = []
+            seen_players = set()
+            raw_plist = raw_players.get("players") if isinstance(raw_players, dict) else []
+            for p in raw_plist or []:
+                if not isinstance(p, dict):
+                    continue
+                pname = str(p.get("name") or "").strip()
+                if not pname:
+                    continue
+                role = _map_pos(str(p.get("position") or ""))
+                if role == "COACH":
+                    if coach_name is None:
+                        coach_name = pname
+                        coach_photo = p.get("imageSrc") or None
+                    continue
+                dedup_key = f"{canonical_team_key(pname)}|{_safe_int(p.get('shirt_number'), 0)}"
+                if dedup_key in seen_players:
+                    continue
+                seen_players.add(dedup_key)
+                pid = str(p.get("id") or "")
+                squad_out.append(
+                    {
+                        "id": f"ww_p_{pid}" if pid else "",
+                        "winwin_id": pid,
+                        "name": pname,
+                        "number": _safe_int(p.get("shirt_number"), 0),
+                        "position": role,
+                        "photoUrl": p.get("imageSrc") or None,
+                        "nationality": p.get("nationality") or None,
+                        "marketValue": str(p.get("marketValue") or "").strip() or None,
+                        "isCaptain": p.get("isCaptain") is True,
+                    }
+                )
+
             payload = {
                 "source": "winwin",
                 "team_id": f"ww_{norm_tid}",
@@ -848,6 +947,9 @@ class WinWinProvider:
                 "bestPlayers": sum_dict.get("bestPlayersData") or [],
                 "leagues": raw_leagues if isinstance(raw_leagues, list) else [],
                 "matches": matches,
+                "coachName": coach_name,
+                "coachPhotoUrl": coach_photo,
+                "squad": squad_out,
             }
             self._cache[cache_key] = (now + self.TTL_TEAM, payload)
             return payload

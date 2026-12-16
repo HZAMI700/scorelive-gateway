@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import io
 import json
 import logging
 import time
@@ -10,10 +11,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 
 from app.broadcaster import LiveBroadcaster
+from app.canonical import CANONICAL_LEAGUES, REVIEW_LOG, lookup_canonical_league
 from app.config import GatewaySettings
 from app.espn_provider import EspnProvider
 from app.fotmob_provider import FotMobLiveProvider
@@ -791,9 +793,92 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"WinWin teams unavailable: {exc}") from exc
 
+    _media_cache: Dict[str, Tuple[bytes, str]] = {}
+
+    @app.get("/canonical/leagues")
+    async def canonical_leagues_list() -> JSONResponse:
+        return JSONResponse(
+            content={
+                "count": len(CANONICAL_LEAGUES),
+                "leagues": [
+                    {
+                        "canonical_id": e.canonical_id,
+                        "espn_slug": e.espn_slug,
+                        "winwin_id": f"ww_{e.winwin_id}" if e.winwin_id else None,
+                        "name_en": e.name_en,
+                        "name_ar": e.name_ar,
+                        "country": e.country,
+                        "is_arabic": e.is_arabic,
+                        "confidence": e.confidence,
+                    }
+                    for e in CANONICAL_LEAGUES
+                ],
+            }
+        )
+
+    @app.get("/canonical/review-log")
+    async def canonical_review_log() -> JSONResponse:
+        return JSONResponse(content={"count": len(REVIEW_LOG), "items": REVIEW_LOG})
+
+    @app.get("/media/image")
+    async def media_image_proxy(
+        url: str = Query(...),
+        size: int = Query(default=256, ge=32, le=512),
+        crop: str = Query(default="face"),
+    ) -> Response:
+        if not (url.startswith("https://") or url.startswith("http://")):
+            raise HTTPException(status_code=400, detail="Invalid image URL")
+        ck = f"{url}|{size}|{crop}"
+        if ck in _media_cache:
+            data, ctype = _media_cache[ck]
+            return Response(
+                content=data,
+                media_type=ctype,
+                headers={"Cache-Control": "public, max-age=2592000"},
+            )
+        if state.winwin is not None:
+            await state.winwin.start()
+        client = state.winwin._client if state.winwin is not None else state.espn_client
+        if client is None:
+            raise HTTPException(status_code=503, detail="HTTP client unavailable")
+        resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+        if resp.status_code != 200:
+            raise HTTPException(status_code=404, detail="Upstream image unavailable")
+        raw_bytes = resp.content
+        ctype = resp.headers.get("content-type", "image/webp")
+        out_bytes = raw_bytes
+        if crop == "face" and "svg" not in ctype.lower():
+            try:
+                from PIL import Image, ImageOps
+
+                im = Image.open(io.BytesIO(raw_bytes))
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA")
+                fitted = ImageOps.fit(
+                    im,
+                    (size, size),
+                    method=Image.Resampling.LANCZOS,
+                    centering=(0.5, 0.25),
+                )
+                buf = io.BytesIO()
+                fitted.save(buf, format="WEBP", quality=86)
+                out_bytes = buf.getvalue()
+                ctype = "image/webp"
+            except Exception:
+                pass
+        if len(_media_cache) > 500:
+            _media_cache.pop(next(iter(_media_cache)))
+        _media_cache[ck] = (out_bytes, ctype)
+        return Response(
+            content=out_bytes,
+            media_type=ctype,
+            headers={"Cache-Control": "public, max-age=2592000"},
+        )
+
     @app.get("/standings/{league_id}")
     async def fotmob_standings(league_id: str) -> JSONResponse:
-        if league_id.startswith("ww_") and state.winwin is not None:
+        canon = lookup_canonical_league(league_id)
+        if (league_id.startswith("ww_") or (canon and canon.is_arabic and canon.winwin_id)) and state.winwin is not None:
             try:
                 return JSONResponse(content=await state.winwin.get_standings(league_id))
             except Exception as exc:

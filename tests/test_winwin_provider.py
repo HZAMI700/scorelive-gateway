@@ -231,3 +231,22 @@ def test_parse_winwin_match_summary():
     assert len(parsed["stats"]) == 1
     assert parsed["homeLineup"]["starters"][0]["photoUrl"] == "https://a/1.png"
     assert parsed["news"][0]["url"] == "https://www.winwin.com/news/99"
+
+
+def test_canonical_resolution_and_multilang_aliases():
+    from app.canonical import (
+        canonical_team_key,
+        resolve_canonical_league_id,
+        resolve_winwin_league_id,
+    )
+
+    assert resolve_winwin_league_id("544") == "3266"
+    assert resolve_winwin_league_id("tun.1") == "3266"
+    assert resolve_canonical_league_id("ww_3266") == "544"
+    assert resolve_canonical_league_id("caf.champions") == "526"
+    assert canonical_team_key("Espérance de Tunis") == canonical_team_key(
+        "الترجي الرياضي التونسي"
+    )
+    assert canonical_team_key("Wydad Casablanca") == canonical_team_key(
+        "الوداد الرياضي"
+    )

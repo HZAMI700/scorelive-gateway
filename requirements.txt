@@ -7,4 +7,5 @@ fotmob-wrapper>=0.0.5
 aiohttp>=3.8.0
 curl_cffi>=0.7.0
 scrapling>=0.4.0
+pillow>=10.0.0
 pytest>=8.0.0,<9.0.0
