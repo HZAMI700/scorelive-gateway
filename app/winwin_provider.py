@@ -10,6 +10,8 @@ import httpx
 
 from app.canonical import (
     canonical_team_key,
+    english_stat_group,
+    english_stat_label,
     lookup_canonical_league,
     resolve_canonical_league_id,
     resolve_winwin_league_id,
@@ -38,6 +40,14 @@ WINWIN_LEAGUE_SCORERS_URL = (
     f"{WINWIN_SITE}/api/component_data/leagues_summary_section/82033"
     "?path=%2Fleagues%2F%3Aid&id={league_id}&endpoint_no=4&v=01"
 )
+WINWIN_LEAGUE_PLAYER_STANDINGS_URL = (
+    f"{WINWIN_SITE}/api/component_data/league_player_standings/53998"
+    "?path=%2Fleagues%2F%3Aid%2Ftop-players&id={league_id}&v=01"
+)
+WINWIN_LEAGUE_TEAM_STATS_URL = (
+    f"{WINWIN_SITE}/api/component_data/league_team_stats/106487"
+    "?path=%2Fleagues%2F%3Aid%2Fteams&id={league_id}&v=01"
+)
 WINWIN_TEAM_SUMMARY_URL = (
     f"{WINWIN_SITE}/api/component_data/teams_summary_section/53963"
     "?path=%2Fteams%2F%3Aid&id={team_id}&v=01"
@@ -46,9 +56,13 @@ WINWIN_TEAM_MATCHES_URL = (
     f"{WINWIN_SITE}/api/component_data/teams_summary_section/53963"
     "?path=%2Fteams%2F%3Aid&id={team_id}&endpoint_no=2&v=01"
 )
-WINWIN_TEAM_LEAGUES_URL = (
-    f"{WINWIN_SITE}/api/component_data/current_leagues_section/54064"
-    "?path=%2Fteams%2F%3Aid&id={team_id}&v=01"
+WINWIN_TEAM_FULL_MATCHES_URL = (
+    f"{WINWIN_SITE}/api/component_data/country_matches_section/53966"
+    "?path=%2Fteams%2F%3Aid%2Fmatches&id={team_id}&v=01"
+)
+WINWIN_TEAM_STANDINGS_URL = (
+    f"{WINWIN_SITE}/api/component_data/team_standings/53962"
+    "?path=%2Fteams%2F%3Aid%2Fresults&id={team_id}&v=01"
 )
 WINWIN_TEAM_PLAYERS_URL = (
     f"{WINWIN_SITE}/api/component_data/subpage_players/53991"
@@ -813,49 +827,153 @@ class WinWinProvider:
             return cached[1]
 
         try:
-            scorers_raw, summary_raw = await asyncio.gather(
+            player_standings_raw, team_stats_raw, scorers_raw, summary_raw = await asyncio.gather(
+                self._get_json(WINWIN_LEAGUE_PLAYER_STANDINGS_URL.format(league_id=norm_lid)),
+                self._get_json(WINWIN_LEAGUE_TEAM_STATS_URL.format(league_id=norm_lid)),
                 self._get_json(WINWIN_LEAGUE_SCORERS_URL.format(league_id=norm_lid)),
                 self._get_json(WINWIN_LEAGUE_SUMMARY_URL.format(league_id=norm_lid)),
                 return_exceptions=True,
             )
-            items = []
+
+            items: List[Dict[str, Any]] = []
+            seen_stat_keys = set()
+
+            def _parse_stat_player(p: Dict[str, Any]) -> Dict[str, Any]:
+                pid = str(p.get("id") or "")
+                team_obj = p.get("team") if isinstance(p.get("team"), dict) else {}
+                tid = str(team_obj.get("id") or p.get("teamId") or "")
+                tname = str(team_obj.get("name") or p.get("teamName") or "").strip()
+                tlogo = team_obj.get("logo") or p.get("teamLogo") or None
+                val_raw = p.get("value")
+                try:
+                    val_num: Any = float(val_raw) if isinstance(val_raw, float) or ("." in str(val_raw or "")) else _safe_int(val_raw, 0)
+                except Exception:
+                    val_num = _safe_int(val_raw, 0)
+                return {
+                    "id": f"ww_p_{pid}" if pid else "",
+                    "name": str(p.get("name") or "").strip(),
+                    "photoUrl": p.get("playerLogo") or None,
+                    "teamId": f"ww_{tid}" if tid else "",
+                    "teamLogo": tlogo,
+                    "teamName": tname,
+                    "value": val_num,
+                    "rank": _safe_int(p.get("rank"), 0),
+                    "nationality": p.get("nationality"),
+                    "position": p.get("position"),
+                }
+
+            # Primary: Full /ترتيب-اللاعبين endpoint (league_player_standings/53998)
+            if isinstance(player_standings_raw, dict):
+                for grp in player_standings_raw.get("PlayerStandings") or []:
+                    if not isinstance(grp, dict):
+                        continue
+                    grp_ar = str(grp.get("category") or "").strip()
+                    grp_en = english_stat_group(grp_ar)
+                    for cat in grp.get("items") or []:
+                        if not isinstance(cat, dict):
+                            continue
+                        cat_key = str(cat.get("key") or "").strip()
+                        if not cat_key or cat_key in seen_stat_keys:
+                            continue
+                        players_out = [
+                            _parse_stat_player(p)
+                            for p in (cat.get("players") or [])
+                            if isinstance(p, dict) and str(p.get("name") or "").strip()
+                        ]
+                        if not players_out:
+                            continue
+                        seen_stat_keys.add(cat_key)
+                        title_ar = str(cat.get("category") or cat.get("title") or "").strip()
+                        items.append(
+                            {
+                                "key": cat_key,
+                                "group": grp_en,
+                                "groupAr": grp_ar,
+                                "title": english_stat_label(cat_key, title_ar),
+                                "titleAr": title_ar,
+                                "players": players_out,
+                            }
+                        )
+
+            # Fallback/supplement from leagues_summary_section endpoint_no=4
             if isinstance(scorers_raw, dict):
                 tps = scorers_raw.get("topPlayerStats") or {}
                 for cat in tps.get("items") or []:
                     if not isinstance(cat, dict):
                         continue
-                    cat_key = str(cat.get("key") or "")
-                    players_out = []
-                    for p in cat.get("players") or []:
-                        if not isinstance(p, dict):
-                            continue
-                        pid = str(p.get("id") or "")
-                        players_out.append(
-                            {
-                                "id": f"ww_p_{pid}" if pid else "",
-                                "name": str(p.get("name") or "").strip(),
-                                "photoUrl": p.get("playerLogo") or None,
-                                "teamLogo": p.get("teamLogo") or None,
-                                "teamName": str(p.get("teamName") or "").strip(),
-                                "value": _safe_int(p.get("value"), 0),
-                                "nationality": p.get("nationality"),
-                                "position": p.get("position"),
-                            }
-                        )
+                    cat_key = str(cat.get("key") or "").strip()
+                    if not cat_key or cat_key in seen_stat_keys:
+                        continue
+                    players_out = [
+                        _parse_stat_player(p)
+                        for p in (cat.get("players") or [])
+                        if isinstance(p, dict) and str(p.get("name") or "").strip()
+                    ]
+                    if not players_out:
+                        continue
+                    seen_stat_keys.add(cat_key)
+                    title_ar = str(cat.get("title") or "").strip()
                     items.append(
                         {
                             "key": cat_key,
-                            "title": str(cat.get("title") or "").strip(),
+                            "group": "Top Stats",
+                            "groupAr": "أبرز الإحصائيات",
+                            "title": english_stat_label(cat_key, title_ar),
+                            "titleAr": title_ar,
                             "players": players_out,
                         }
                     )
+
+            # League Team Stats (league_team_stats/106487)
+            team_stats_out: List[Dict[str, Any]] = []
+            if isinstance(team_stats_raw, dict):
+                for grp in team_stats_raw.get("TeamStats") or []:
+                    if not isinstance(grp, dict):
+                        continue
+                    grp_ar = str(grp.get("category") or "").strip()
+                    grp_en = english_stat_group(grp_ar)
+                    for cat in grp.get("items") or []:
+                        if not isinstance(cat, dict):
+                            continue
+                        ckey = str(cat.get("key") or "").strip()
+                        rows_out = []
+                        for row in cat.get("rows") or []:
+                            if not isinstance(row, dict):
+                                continue
+                            tid = str(row.get("id") or "")
+                            tname = str(row.get("name") or "").strip()
+                            if not tname:
+                                continue
+                            rows_out.append(
+                                {
+                                    "teamId": f"ww_{tid}" if tid else "",
+                                    "teamName": tname,
+                                    "teamLogo": row.get("logo") or None,
+                                    "value": row.get("value") if row.get("value") is not None else row.get("stat"),
+                                }
+                            )
+                        if rows_out:
+                            title_ar = str(cat.get("title") or "").strip()
+                            team_stats_out.append(
+                                {
+                                    "key": ckey,
+                                    "group": grp_en,
+                                    "groupAr": grp_ar,
+                                    "title": english_stat_label(ckey, str(cat.get("type") or title_ar)),
+                                    "titleAr": title_ar,
+                                    "teams": rows_out,
+                                }
+                            )
+
             news = _parse_articles(
                 summary_raw.get("relatedArticles") if isinstance(summary_raw, dict) else []
             )
             payload = {
                 "source": "winwin",
                 "league_id": f"ww_{norm_lid}",
+                "canonical_id": canonical_lid,
                 "stats": items,
+                "teamStats": team_stats_out,
                 "news": news,
             }
             self._cache[cache_key] = (now + self.TTL_NEWS, payload)
@@ -875,20 +993,95 @@ class WinWinProvider:
             return cached[1]
 
         try:
-            summary, raw_matches, raw_leagues, raw_players = await asyncio.gather(
+            summary, full_matches_raw, recent_matches_raw, standings_raw, raw_players = await asyncio.gather(
                 self._get_json(WINWIN_TEAM_SUMMARY_URL.format(team_id=norm_tid)),
+                self._get_json(WINWIN_TEAM_FULL_MATCHES_URL.format(team_id=norm_tid)),
                 self._get_json(WINWIN_TEAM_MATCHES_URL.format(team_id=norm_tid)),
-                self._get_json(WINWIN_TEAM_LEAGUES_URL.format(team_id=norm_tid)),
+                self._get_json(WINWIN_TEAM_STANDINGS_URL.format(team_id=norm_tid)),
                 self._get_json(WINWIN_TEAM_PLAYERS_URL.format(team_id=norm_tid)),
                 return_exceptions=True,
             )
             matches: List[Dict[str, Any]] = []
-            if isinstance(raw_matches, list):
-                for m in raw_matches:
-                    if isinstance(m, dict) and m.get("id"):
-                        matches.append(_normalize_match_obj(m))
+            seen_mids = set()
+            league_counts: Dict[str, int] = {}
+            leagues_by_id: Dict[str, Dict[str, Any]] = {}
+            detected_team_name: Optional[str] = None
+            detected_team_logo: Optional[str] = None
+
+            def _ingest_team_match(m_obj: Any) -> None:
+                nonlocal detected_team_name, detected_team_logo
+                if not isinstance(m_obj, dict) or not m_obj.get("id"):
+                    return
+                mid = str(m_obj.get("id"))
+                if mid in seen_mids:
+                    return
+                # Verify this match actually involves norm_tid
+                t1 = m_obj.get("team1") if isinstance(m_obj.get("team1"), dict) else {}
+                t2 = m_obj.get("team2") if isinstance(m_obj.get("team2"), dict) else {}
+                t1_id = str(t1.get("id") or "")
+                t2_id = str(t2.get("id") or "")
+                if norm_tid not in (t1_id, t2_id):
+                    return
+                if t1_id == norm_tid and not detected_team_name:
+                    detected_team_name = str(t1.get("name") or "").strip() or None
+                    detected_team_logo = t1.get("logo") or None
+                elif t2_id == norm_tid and not detected_team_name:
+                    detected_team_name = str(t2.get("name") or "").strip() or None
+                    detected_team_logo = t2.get("logo") or None
+
+                seen_mids.add(mid)
+                norm_m = _normalize_match_obj(m_obj)
+                matches.append(norm_m)
+
+                lg = m_obj.get("league") if isinstance(m_obj.get("league"), dict) else {}
+                lid = str(lg.get("id") or "")
+                lname = str(lg.get("name") or "").strip()
+                if lid and lname:
+                    canon_lid = resolve_canonical_league_id(lid)
+                    canon_entry = lookup_canonical_league(lid)
+                    league_counts[lid] = league_counts.get(lid, 0) + 1
+                    leagues_by_id[lid] = {
+                        "id": f"ww_{lid}",
+                        "canonical_id": canon_lid,
+                        "name": canon_entry.name_en if canon_entry else lname,
+                        "nameAr": canon_entry.name_ar if canon_entry else lname,
+                        "country": canon_entry.country if canon_entry else "",
+                        "logo": lg.get("logo") or None,
+                    }
+
+            # 1. Full season matches from /المباريات-والنتائج (country_matches_section/53966)
+            if isinstance(full_matches_raw, dict):
+                for month_blk in full_matches_raw.get("matchList") or []:
+                    if isinstance(month_blk, dict):
+                        for m_obj in month_blk.get("matches") or []:
+                            _ingest_team_match(m_obj)
+                    elif isinstance(month_blk, dict) and month_blk.get("id"):
+                        _ingest_team_match(month_blk)
+
+            # 2. Upcoming/recent grouped matches from teams_summary_section?endpoint_no=2
+            if isinstance(recent_matches_raw, list):
+                for entry in recent_matches_raw:
+                    if isinstance(entry, dict) and isinstance(entry.get("matches"), list):
+                        for m_obj in entry.get("matches") or []:
+                            _ingest_team_match(m_obj)
+                    elif isinstance(entry, dict) and entry.get("id"):
+                        _ingest_team_match(entry)
+
+            # Sort team's TRUE leagues so domestic league (highest match count & non-cup) comes FIRST!
+            def _league_priority(lid_key: str) -> Tuple[int, int]:
+                c_entry = lookup_canonical_league(lid_key)
+                is_domestic = 1 if (c_entry and c_entry.canonical_id not in ("526", "525", "42", "73")) else 0
+                return (is_domestic, league_counts.get(lid_key, 0))
+
+            ordered_leagues = [
+                leagues_by_id[lid]
+                for lid in sorted(leagues_by_id.keys(), key=_league_priority, reverse=True)
+            ]
+
             sum_dict = summary if isinstance(summary, dict) else {}
-            news = _parse_articles(sum_dict.get("relatedArticles"))
+            news_articles = _parse_articles(sum_dict.get("relatedArticles"))
+            if not news_articles and isinstance(full_matches_raw, dict):
+                news_articles = _parse_articles(full_matches_raw.get("relatedNews"))
 
             def _map_pos(pos_raw: str) -> str:
                 p = pos_raw.strip().lower()
@@ -943,10 +1136,14 @@ class WinWinProvider:
             payload = {
                 "source": "winwin",
                 "team_id": f"ww_{norm_tid}",
+                "teamName": detected_team_name,
+                "teamLogo": detected_team_logo,
+                "domesticLeague": ordered_leagues[0] if ordered_leagues else None,
                 "summary": sum_dict,
-                "news": news,
+                "news": news_articles,
                 "bestPlayers": sum_dict.get("bestPlayersData") or [],
-                "leagues": raw_leagues if isinstance(raw_leagues, list) else [],
+                "leagues": ordered_leagues,
+                "standingsSeasons": standings_raw.get("seasons") if isinstance(standings_raw, dict) else [],
                 "matches": matches,
                 "coachName": coach_name,
                 "coachPhotoUrl": coach_photo,
@@ -971,6 +1168,7 @@ class WinWinProvider:
             if not isinstance(lr, dict):
                 continue
             lid = str(lr.get("league_id") or "")
+            canon_lid = str(lr.get("canonical_id") or resolve_canonical_league_id(lid))
             for t in lr.get("teams") or []:
                 if not isinstance(t, dict):
                     continue
@@ -986,6 +1184,7 @@ class WinWinProvider:
                         "shortName": tname,
                         "logo": t.get("logo") or None,
                         "league_id": lid,
+                        "canonical_league_id": canon_lid,
                     }
 
         q = _norm_team_name(query)

@@ -26,20 +26,111 @@ class CanonicalLeagueEntry:
 
 
 CANONICAL_LEAGUES: tuple[CanonicalLeagueEntry, ...] = (
-    CanonicalLeagueEntry("544", "tun.1", "3266", "Tunisian Ligue 1", "الدوري التونسي للمحترفين", "Tunisia"),
-    CanonicalLeagueEntry("530", "mar.1", "2639", "Moroccan Botola Pro", "البطولة المغربية الاحترافية إنوي", "Morocco"),
-    CanonicalLeagueEntry("519", "egy.1", "1880", "Egyptian Premier League", "الدوري المصري", "Egypt"),
+    # Arabic & MENA / African / Asian competitions
+    CanonicalLeagueEntry("544", "tun.1", "3266", "Tunisian Ligue Professionnelle 1", "الدوري التونسي للمحترفين", "Tunisia"),
+    CanonicalLeagueEntry("530", "mar.1", "2639", "Botola Pro Inwi", "البطولة المغربية الاحترافية إنوي", "Morocco"),
+    CanonicalLeagueEntry("519", "egy.1", "1880", "Egyptian Premier League", "الدوري المصري الممتاز", "Egypt"),
     CanonicalLeagueEntry("536", "ksa.1", "2980", "Saudi Pro League", "دوري روشن السعودي", "Saudi Arabia"),
     CanonicalLeagueEntry("516", "alg.1", "1429", "Algerian Ligue 1", "الدوري الجزائري للمحترفين", "Algeria"),
-    CanonicalLeagueEntry("524", "irq.1", "2353", "Iraqi Stars League", "دوري نجوم العراق", "Iraq"),
+    CanonicalLeagueEntry("524", "irq.1", "2353", "Iraq Stars League", "دوري نجوم العراق", "Iraq"),
     CanonicalLeagueEntry("ss_929", "jor.1", "2419", "Jordan Pro League", "الدوري الأردني للمحترفين", "Jordan"),
     CanonicalLeagueEntry("538", "uae.1", "3354", "UAE Pro League", "الدوري الإماراتي للمحترفين", "UAE"),
     CanonicalLeagueEntry("535", "qat.1", "2781", "Qatar Stars League", "دوري نجوم قطر", "Qatar"),
     CanonicalLeagueEntry("529", "kuw.1", "2459", "Kuwait Premier League", "الدوري الكويتي", "Kuwait"),
-    CanonicalLeagueEntry("526", "caf.champions", "1286", "CAF Champions League", "دوري أبطال أفريقيا", "Africa"),
+    CanonicalLeagueEntry("526", "caf.champions", "1286", "CAF Champions League", "دوري أبطال إفريقيا", "Africa"),
     CanonicalLeagueEntry("525", "afc.champions", "1528", "AFC Champions League Elite", "دوري أبطال آسيا للنخبة", "Asia"),
+    # European top competitions (WinWin deep player/team stats enrichment in English)
     CanonicalLeagueEntry("42", "uefa.champions", "2001", "UEFA Champions League", "دوري أبطال أوروبا", "Europe", is_arabic=False),
+    CanonicalLeagueEntry("73", "uefa.europa", "2012", "UEFA Europa League", "الدوري الأوروبي", "Europe", is_arabic=False),
+    CanonicalLeagueEntry("47", "eng.1", "1924", "Premier League", "الدوري الإنجليزي الممتاز", "England", is_arabic=False),
+    CanonicalLeagueEntry("87", "esp.1", "3167", "La Liga", "الدوري الإسباني", "Spain", is_arabic=False),
+    CanonicalLeagueEntry("55", "ita.1", "2375", "Serie A", "الدوري الإيطالي", "Italy", is_arabic=False),
+    CanonicalLeagueEntry("54", "ger.1", "2243", "Bundesliga", "الدوري الألماني", "Germany", is_arabic=False),
+    CanonicalLeagueEntry("53", "fra.1", "2188", "Ligue 1", "الدوري الفرنسي", "France", is_arabic=False),
 )
+
+WINWIN_STAT_LABELS_EN: Dict[str, str] = {
+    "goal_involvements": "Goal Involvements",
+    "goals": "Goals",
+    "penalty_goals": "Penalty Goals",
+    "assists": "Assists",
+    "goalAssists": "Assists",
+    "bookings": "Yellow & Red Cards",
+    "yellowCards": "Yellow Cards",
+    "totalRedCards": "Red Cards",
+    "own_goals": "Own Goals",
+    "fouled": "Fouls Drawn",
+    "fouls": "Fouls Committed",
+    "totalFoulsConceded": "Fouls Committed",
+    "offsides": "Offsides",
+    "interceptions": "Interceptions",
+    "clean_sheets": "Clean Sheets",
+    "cleanSheets": "Clean Sheets",
+    "saves": "Saves",
+    "savesMade": "Saves",
+    "savesMadeFromInsideBox": "Saves Inside Box",
+    "goalsConceded": "Goals Conceded",
+    "penaltyGoalsConceded": "Penalties Conceded",
+    "catches": "Catches",
+    "punches": "Punches",
+    "gamesPlayed": "Appearances",
+    "timePlayed": "Minutes Played",
+    "shotsCreated": "Chances Created",
+    "recoveries": "Ball Recoveries",
+    "totalTackles": "Tackles",
+    "tacklesWon": "Tackles Won",
+    "tacklesLost": "Tackles Lost",
+    "totalShots": "Total Shots",
+    "shotsOnTarget": "Shots on Target",
+    "shotsOffTarget": "Shots off Target",
+    "foulWonPenalty": "Penalties Won",
+    "totalBigChancesCreated": "Big Chances Created",
+    "totalBigChancesMissed": "Big Chances Missed",
+    "totalBigChancesScored": "Big Chances Scored",
+    "headedGoals": "Headed Goals",
+    "goalsFromInsideBox": "Goals Inside Box",
+    "successfulDribbles": "Successful Dribbles",
+    "totalPasses": "Total Passes",
+    "totalSuccessfulPasses": "Accurate Passes",
+    "totalUnsuccessfulPasses": "Inaccurate Passes",
+    "successfulLongPasses": "Accurate Long Balls",
+    "successfulShortPasses": "Accurate Short Passes",
+    "unsuccessfulShortPasses": "Missed Short Passes",
+    "forwardPasses": "Forward Passes",
+    "successfulPassesOppositionHalf": "Passes in Opp. Half",
+    "totalLossesOfPossession": "Possession Lost",
+    "keyPasses": "Key Passes",
+    "blockedShots": "Blocked Shots",
+    "blocks": "Defensive Blocks",
+    "totalClearances": "Clearances",
+    "duels": "Total Duels",
+    "duelsWon": "Duels Won",
+    "duelsLost": "Duels Lost",
+    "aerialDuels": "Aerial Duels",
+    "aerialDuelsWon": "Aerial Duels Won",
+    "aerialDuelsLost": "Aerial Duels Lost",
+}
+
+WINWIN_STAT_GROUPS_EN: Dict[str, str] = {
+    "أبرز الإحصائيات": "Top Stats",
+    "الهجوم": "Attack",
+    "التمرير وصناعة اللعب": "Passing & Creativity",
+    "الدفاع": "Defense",
+    "حراسة المرمى": "Goalkeeping",
+    "الانضباط والأخطاء": "Discipline",
+}
+
+
+def english_stat_label(key: str, fallback_ar: str = "") -> str:
+    if key in WINWIN_STAT_LABELS_EN:
+        return WINWIN_STAT_LABELS_EN[key]
+    # Humanize camelCase / snake_case key
+    cleaned = re.sub(r"([a-z])([A-Z])", r"\1 \2", key or "").replace("_", " ").strip()
+    return cleaned.title() if cleaned else fallback_ar
+
+
+def english_stat_group(ar_group: str) -> str:
+    return WINWIN_STAT_GROUPS_EN.get((ar_group or "").strip(), (ar_group or "").strip() or "Stats")
 
 _BY_ANY_LEAGUE_ID: Dict[str, CanonicalLeagueEntry] = {}
 for _e in CANONICAL_LEAGUES:
