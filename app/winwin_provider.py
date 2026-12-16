@@ -516,6 +516,7 @@ def parse_winwin_standings(raw: Any, league_id: str) -> Dict[str, Any]:
                         "form": str(t.get("form") or "").strip() or None,
                         "zone_key": st_ind.get("key"),
                         "zone_color": st_ind.get("color"),
+                        "group_name": grp_title if grp_title else None,
                     }
                     grp_rows.append(row)
                     rows_flat.append(row)
