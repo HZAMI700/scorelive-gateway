@@ -190,43 +190,224 @@ def normalize_multilang_name(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-# Multilingual alias groups mapping AR / FR / EN club names to one canonical key
-_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("esperance de tunis", "esperance tunis", "es tunis", "الترجي التونسي", "الترجي الرياضي التونسي", "الترجي"),
-    ("club africain", "النادي الافريقي", "الافريقي"),
-    ("etoile du sahel", "etoile sportive du sahel", "es sahel", "النجم الساحلي", "النجم الرياضي الساحلي"),
-    ("cs sfaxien", "النادي الصفاقسي", "الصفاقسي"),
-    ("us ben guerdane", "اتحاد بنقردان", "الاتحاد الرياضي ببنقردان"),
-    ("stade tunisien", "الملعب التونسي"),
-    ("us monastir", "الاتحاد المنستيري"),
-    ("wydad ac", "wydad casablanca", "الوداد الرياضي", "الوداد البيضاوي", "الوداد"),
-    ("raja casablanca", "raja club athletic", "الرجاء الرياضي", "الرجاء البيضاوي", "الرجاء"),
-    ("as far", "far rabat", "الجيش الملكي"),
-    ("rs berkane", "renaissance berkane", "نهضه بركان", "النهضه البركانيه"),
-    ("fath union sport", "fus rabat", "الفتح الرباطي"),
-    ("al ahly", "al ahly cairo", "الاهلي المصري", "الاهلي"),
-    ("zamalek", "الزمالك"),
-    ("pyramids", "بيراميدز"),
-    ("al masry", "المصري", "المصري البورسعيدي"),
-    ("al hilal", "al hilal riyadh", "الهلال السعودي", "الهلال"),
-    ("al nassr", "النصر السعودي", "النصر"),
-    ("al ittihad", "al ittihad jeddah", "الاتحاد السعودي", "الاتحاد"),
-    ("al ahli jeddah", "al ahli saudi", "الاهلي السعودي"),
-    ("al shabab", "الشباب السعودي"),
-    ("al qadisiyah", "al qadsiah", "القادسيه السعودي", "القادسيه"),
-    ("mc alger", "مولوديه الجزائر"),
-    ("usm alger", "اتحاد الجزائر", "اتحاد العاصمه"),
-    ("cr belouizdad", "شباب بلوزداد"),
-    ("js kabylie", "شبيبه القبائل"),
-    ("mamelodi sundowns", "ماميلودي صن داونز", "صن داونز"),
-    ("orlando pirates", "اورلاندو بايرتس"),
+# Multilingual alias groups: (Official English Display Name, league_id_hint_or_None, variant1, variant2, ...)
+_TEAM_DISPLAY_DEFS: tuple[tuple[str, Optional[str], tuple[str, ...]], ...] = (
+    # Tunisia (544)
+    ("Espérance de Tunis", "544", ("esperance de tunis", "esperance tunis", "es tunis", "الترجي التونسي", "الترجي الرياضي التونسي", "الترجي الرياضي", "الترجي")),
+    ("Club Africain", "544", ("club africain", "النادي الافريقي", "الافريقي")),
+    ("Étoile du Sahel", "544", ("etoile du sahel", "etoile sportive du sahel", "es sahel", "النجم الساحلي", "النجم الرياضي الساحلي")),
+    ("CS Sfaxien", "544", ("cs sfaxien", "النادي الصفاقسي", "النادي الرياضي الصفاقسي", "الصفاقسي")),
+    ("US Ben Guerdane", "544", ("us ben guerdane", "اتحاد بنقردان", "اتحاد بن قردان", "الاتحاد الرياضي ببنقردان")),
+    ("Stade Tunisien", "544", ("stade tunisien", "الملعب التونسي")),
+    ("US Monastir", "544", ("us monastir", "الاتحاد المنستيري", "الاتحاد الرياضي المنستيري")),
+    ("CA Bizertin", "544", ("ca bizertin", "النادي البنزرتي", "النادي الرياضي البنزرتي")),
+    ("ES Zarzis", "544", ("es zarzis", "الترجي الجرجيسي", "الترجي الرياضي الجرجيسي")),
+    ("ES Métlaoui", "544", ("es metlaoui", "نجم المتلوي", "النجم الرياضي بالمتلوي")),
+    ("Olympique Béja", "544", ("olympique beja", "الأولمبي الباجي", "الاولمبي الباجي")),
+    ("JS Omrane", "544", ("js omrane", "شبيبة العمران")),
+    ("AS Soliman", "544", ("as soliman", "مستقبل سليمان")),
+    ("AS Gabès", "544", ("as gabes", "مستقبل قابس")),
+    ("EGS Gafsa", "544", ("egs gafsa", "قوافل قفصة")),
+    ("US Tataouine", "544", ("us tataouine", "اتحاد تطاوين")),
+    # Morocco (530)
+    ("Wydad AC", "530", ("wydad ac", "wydad casablanca", "الوداد الرياضي", "الوداد البيضاوي", "الوداد")),
+    ("Raja Casablanca", "530", ("raja casablanca", "raja club athletic", "الرجاء الرياضي", "الرجاء البيضاوي", "الرجاء")),
+    ("AS FAR Rabat", "530", ("as far", "far rabat", "الجيش الملكي")),
+    ("RS Berkane", "530", ("rs berkane", "renaissance berkane", "نهضه بركان", "النهضه البركانيه")),
+    ("FUS Rabat", "530", ("fath union sport", "fus rabat", "الفتح الرباطي")),
+    ("MAS Fès", "530", ("maghreb de fes", "mas fes", "المغرب الفاسي")),
+    ("Olympic Safi", "530", ("olympic safi", "أولمبيك آسفي", "اولمبيك اسفي")),
+    ("Hassania Agadir", "530", ("hassania agadir", "حسنية أكادير", "حسنيه اكادير")),
+    ("IR Tanger", "530", ("ir tanger", "اتحاد طنجة")),
+    ("Difaâ El Jadidi", "530", ("difaa el jadidi", "الدفاع الحسني الجديدي")),
+    ("Union Touarga", "530", ("union touarga", "اتحاد تواركة")),
+    ("CODM Meknès", "530", ("codm meknes", "النادي المكناسي")),
+    ("RCA Zemamra", "530", ("renaissance zemamra", "نهضة الزمامرة")),
+    ("Moghreb Tétouan", "530", ("moghreb tetouan", "المغرب التطواني")),
+    # Egypt (519)
+    ("Al Ahly", "519", ("al ahly", "al ahly cairo", "الاهلي المصري", "الاهلي")),
+    ("Zamalek", "519", ("zamalek", "الزمالك")),
+    ("Pyramids FC", "519", ("pyramids", "بيراميدز")),
+    ("Al Masry", "519", ("al masry", "المصري", "المصري البورسعيدي")),
+    ("Ismaily", "519", ("ismaily", "الإسماعيلي", "الاسماعيلي")),
+    ("Al Ittihad Alexandria", "519", ("ittihad alexandria", "الاتحاد السكندري")),
+    ("Ceramica Cleopatra", "519", ("ceramica cleopatra", "سيراميكا كليوباترا")),
+    ("Future FC", "519", ("modern sport", "مودرن سبورت", "فيوتشر")),
+    ("ZED FC", "519", ("zed fc", "زد إف سي", "زد")),
+    ("ENPPI", "519", ("enppi", "إنبي", "انبي")),
+    ("Smouha", "519", ("smouha", "سموحة")),
+    ("National Bank of Egypt", "519", ("national bank", "البنك الأهلي", "البنك الاهلي")),
+    ("Tala'ea El Gaish", "519", ("talaea el gaish", "طلائع الجيش")),
+    ("Pharco FC", "519", ("pharco", "فاركو")),
+    ("El Gouna", "519", ("el gouna", "الجونة")),
+    ("Ghazl El Mahalla", "519", ("ghazl el mahalla", "غزل المحلة")),
+    ("Petrojet", "519", ("petrojet", "بتروجيت")),
+    ("Haras El Hodoud", "519", ("haras el hodoud", "حرس الحدود")),
+    # Saudi Arabia (536)
+    ("Al Hilal", "536", ("al hilal", "al hilal riyadh", "الهلال السعودي", "الهلال")),
+    ("Al Nassr", "536", ("al nassr", "النصر السعودي", "النصر")),
+    ("Al Ittihad", "536", ("al ittihad", "al ittihad jeddah", "الاتحاد السعودي", "الاتحاد")),
+    ("Al Ahli Saudi", "536", ("al ahli jeddah", "al ahli saudi", "الاهلي السعودي", "الأهلي")),
+    ("Al Shabab", "536", ("al shabab", "الشباب السعودي", "الشباب")),
+    ("Al Qadsiah", "536", ("al qadisiyah", "al qadsiah", "القادسيه السعودي", "القادسيه")),
+    ("Al Ettifaq", "536", ("al ettifaq", "الاتفاق السعودي", "الاتفاق")),
+    ("Al Taawoun", "536", ("al taawoun", "التعاون السعودي", "التعاون")),
+    ("Al Fateh", "536", ("al fateh", "الفتح السعودي", "الفتح")),
+    ("Damac FC", "536", ("damac", "ضمك")),
+    ("Al Fayha", "536", ("al fayha", "الفيحاء")),
+    ("Al Khaleej", "536", ("al khaleej", "الخليج")),
+    ("Al Riyadh", "536", ("al riyadh", "الرياض")),
+    ("Al Okhdood", "536", ("al okhdood", "الأخدود", "الاخدود")),
+    ("Al Kholood", "536", ("al kholood", "الخلود")),
+    ("Al Raed", "536", ("al raed", "الرائد")),
+    ("Al Wehda", "536", ("al wehda", "الوحدة السعودي", "الوحدة")),
+    ("Al Orobah", "536", ("al orobah", "العروبة")),
+    ("Al Hazem", "536", ("al hazem", "الحزم")),
+    ("Neom SC", "536", ("neom sc", "نيوم")),
+    ("Al Najma", "536", ("al najma", "النجمة")),
+    # Algeria (516)
+    ("MC Alger", "516", ("mc alger", "مولوديه الجزائر")),
+    ("USM Alger", "516", ("usm alger", "اتحاد الجزائر", "اتحاد العاصمه")),
+    ("CR Belouizdad", "516", ("cr belouizdad", "شباب بلوزداد")),
+    ("JS Kabylie", "516", ("js kabylie", "شبيبه القبائل")),
+    ("ES Sétif", "516", ("es setif", "وفاق سطيف")),
+    ("CS Constantine", "516", ("cs constantine", "شباب قسنطينة")),
+    ("Paradou AC", "516", ("paradou", "نادي بارادو", "بارادو")),
+    ("MC Oran", "516", ("mc oran", "مولودية وهران")),
+    ("ASO Chlef", "516", ("aso chlef", "أولمبي الشلف", "اولمبي الشلف")),
+    ("JS Saoura", "516", ("js saoura", "شبيبة الساورة")),
+    ("USM Khenchela", "516", ("usm khenchela", "اتحاد خنشلة")),
+    # UAE (538), Qatar (535), Kuwait (529), Iraq (524), Jordan (ss_929), CAF (526)
+    ("Al Ain", "538", ("al ain", "العين الإماراتي", "العين")),
+    ("Shabab Al Ahli", "538", ("shabab al ahli", "شباب الأهلي", "شباب الاهلي")),
+    ("Al Wasl", "538", ("al wasl", "الوصل")),
+    ("Al Jazira", "538", ("al jazira", "الجزيرة الإماراتي", "الجزيرة")),
+    ("Sharjah FC", "538", ("sharjah", "الشارقة")),
+    ("Al Wahda UAE", "538", ("al wahda uae", "الوحدة الإماراتي")),
+    ("Al Sadd", "535", ("al sadd", "السد القطري", "السد")),
+    ("Al Duhail", "535", ("al duhail", "الدحيل")),
+    ("Al Rayyan", "535", ("al rayyan", "الريان")),
+    ("Al Gharafa", "535", ("al gharafa", "الغرافة")),
+    ("Al Arabi Qatar", "535", ("al arabi qatar", "العربي القطري")),
+    ("Al Wakrah", "535", ("al wakrah", "الوكرة")),
+    ("Al Kuwait", "529", ("al kuwait", "الكويت الكويتي", "نادي الكويت")),
+    ("Qadsia SC", "529", ("qadsia sc", "القادسية الكويتي")),
+    ("Al Arabi Kuwait", "529", ("al arabi kuwait", "العربي الكويتي")),
+    ("Al Shorta", "524", ("al shorta", "الشرطة العراقي", "الشرطة")),
+    ("Al Quwa Al Jawiya", "524", ("al quwa al jawiya", "القوة الجوية")),
+    ("Al Zawraa", "524", ("al zawraa", "الزوراء")),
+    ("Al Faisaly Jordan", "ss_929", ("al faisaly", "الفيصلي الأردني", "الفيصلي")),
+    ("Al Wehdat", "ss_929", ("al wehdat", "الوحدات")),
+    ("Al Hussein Irbid", "ss_929", ("al hussein", "الحسين إربد", "الحسين")),
+    ("Mamelodi Sundowns", "526", ("mamelodi sundowns", "ماميلودي صن داونز", "صن داونز")),
+    ("Orlando Pirates", "526", ("orlando pirates", "اورلاندو بايرتس")),
+    ("Al Hilal Omdurman", "526", ("al hilal omdurman", "الهلال السوداني")),
+    ("Young Africans", "526", ("young africans", "يانغ أفريكانز", "يانج افريكانز")),
+    ("Simba SC", "526", ("simba sc", "سيمبا")),
+    ("TP Mazembe", "526", ("tp mazembe", "مازيمبي")),
+    # Arab & International National Teams
+    ("Morocco", None, ("morocco", "المغرب", "منتخب المغرب")),
+    ("Tunisia", None, ("tunisia", "تونس", "منتخب تونس")),
+    ("Egypt", None, ("egypt", "مصر", "منتخب مصر")),
+    ("Algeria", None, ("algeria", "الجزائر", "منتخب الجزائر")),
+    ("Saudi Arabia", None, ("saudi arabia", "السعودية", "السعوديه", "منتخب السعودية")),
+    ("Qatar", None, ("qatar", "قطر", "منتخب قطر")),
+    ("Iraq", None, ("iraq", "العراق", "منتخب العراق")),
+    ("Jordan", None, ("jordan", "الأردن", "الاردن", "منتخب الأردن")),
+    ("United Arab Emirates", None, ("uae", "الإمارات", "الامارات")),
+    ("Kuwait", None, ("kuwait", "الكويت")),
+    ("Oman", None, ("oman", "عمان", "عُمان")),
+    ("Bahrain", None, ("bahrain", "البحرين")),
+    ("Palestine", None, ("palestine", "فلسطين")),
+    ("Syria", None, ("syria", "سوريا")),
+    ("Lebanon", None, ("lebanon", "لبنان")),
+    ("Libya", None, ("libya", "ليبيا")),
+    ("Sudan", None, ("sudan", "السودان")),
+    ("Mauritania", None, ("mauritania", "موريتانيا")),
 )
 
 _CANONICAL_TEAM_ALIAS: Dict[str, str] = {}
-for _grp in _ALIAS_GROUPS:
-    _root = _grp[0]
-    for _variant in _grp:
-        _CANONICAL_TEAM_ALIAS[normalize_multilang_name(_variant)] = _root
+_EN_NAME_BY_NORM_LEAGUE: Dict[tuple[str, Optional[str]], str] = {}
+_EN_NAME_BY_NORM: Dict[str, str] = {}
+
+for _en_name, _lid_hint, _variants in _TEAM_DISPLAY_DEFS:
+    _root = normalize_multilang_name(_en_name)
+    for _variant in (_en_name, *_variants):
+        _nv = normalize_multilang_name(_variant)
+        if not _nv:
+            continue
+        _CANONICAL_TEAM_ALIAS.setdefault(_nv, _root)
+        _EN_NAME_BY_NORM_LEAGUE[(_nv, _lid_hint)] = _en_name
+        _EN_NAME_BY_NORM.setdefault(_nv, _en_name)
+
+_WIKIDATA_EN_CACHE: Dict[str, Optional[str]] = {}
+
+
+def english_team_name(raw_name: str, league_id: Optional[str] = None) -> str:
+    """Resolve an Arabic WinWin team name to its official English name when known."""
+    s = (raw_name or "").strip()
+    if not s:
+        return s
+    nv = normalize_multilang_name(s)
+    if league_id:
+        canon_l = resolve_canonical_league_id(league_id)
+        hit = _EN_NAME_BY_NORM_LEAGUE.get((nv, canon_l))
+        if hit:
+            return hit
+    hit_any = _EN_NAME_BY_NORM.get(nv)
+    if hit_any:
+        return hit_any
+    cached = _WIKIDATA_EN_CACHE.get(nv)
+    if cached:
+        return cached
+    return s
+
+
+def has_arabic_chars(text: str) -> bool:
+    return bool(re.search(r"[\u0600-\u06FF]", text or ""))
+
+
+async def resolve_english_name_wikidata(
+    ar_name: str,
+    http_client: Any,
+    league_id: Optional[str] = None,
+) -> str:
+    """Resolve an unknown Arabic club/team name via Wikidata API (cached permanently in RAM)."""
+    direct = english_team_name(ar_name, league_id=league_id)
+    if not has_arabic_chars(direct):
+        return direct
+    nv = normalize_multilang_name(ar_name)
+    if nv in _WIKIDATA_EN_CACHE:
+        return _WIKIDATA_EN_CACHE[nv] or ar_name
+    if http_client is None:
+        return ar_name
+    try:
+        resp = await http_client.get(
+            "https://www.wikidata.org/w/api.php",
+            params={
+                "action": "wbsearchentities",
+                "search": ar_name,
+                "language": "ar",
+                "uselang": "en",
+                "format": "json",
+                "limit": "3",
+            },
+            headers={"User-Agent": "ScoreLiveGateway/2.0 (contact@scorelive.app)"},
+            timeout=4.0,
+        )
+        if resp.status_code == 200:
+            hits = (resp.json() or {}).get("search") or []
+            for h in hits:
+                desc = str(h.get("description") or "").lower()
+                lbl = str(h.get("label") or "").strip()
+                if lbl and not has_arabic_chars(lbl):
+                    if any(k in desc for k in ("football", "soccer", "club", "team", "sport")) or len(hits) == 1:
+                        _WIKIDATA_EN_CACHE[nv] = lbl
+                        return lbl
+    except Exception:
+        pass
+    _WIKIDATA_EN_CACHE[nv] = None
+    return ar_name
 
 
 def canonical_team_key(name: str) -> str:

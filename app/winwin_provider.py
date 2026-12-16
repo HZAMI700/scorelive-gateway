@@ -12,6 +12,7 @@ from app.canonical import (
     canonical_team_key,
     english_stat_group,
     english_stat_label,
+    english_team_name,
     lookup_canonical_league,
     resolve_canonical_league_id,
     resolve_winwin_league_id,
@@ -260,26 +261,37 @@ def _normalize_match_obj(
     t2_id = str(t2.get("id") or "")
     st = _parse_status(m)
 
+    canon_lg = lookup_canonical_league(f"ww_{eff_lid}") if eff_lid else None
+    t1_ar = str(t1.get("name") or "").strip()
+    t2_ar = str(t2.get("name") or "").strip()
+    t1_en = english_team_name(t1_ar, league_id=f"ww_{eff_lid}" if eff_lid else None)
+    t2_en = english_team_name(t2_ar, league_id=f"ww_{eff_lid}" if eff_lid else None)
+
     return {
         "id": f"ww_{mid}",
         "winwin_id": mid,
         "source": "winwin",
         "league_id": f"ww_{eff_lid}" if eff_lid else "",
-        "leagueName": eff_lname,
+        "leagueName": canon_lg.name_en if canon_lg else eff_lname,
+        "leagueNameAr": canon_lg.name_ar if canon_lg else eff_lname,
         "leagueLogo": eff_llogo,
         "is_arabic_league": eff_ar,
         "round": m.get("round") or m.get("roundName") or m.get("gameWeek"),
         "home": {
             "id": f"ww_{t1_id}" if t1_id else "",
-            "name": str(t1.get("name") or "").strip(),
-            "shortName": str(t1.get("shortName") or t1.get("name") or "").strip(),
+            "name": t1_en,
+            "nameEn": t1_en,
+            "nameAr": t1_ar,
+            "shortName": t1_en if t1_en != t1_ar else str(t1.get("shortName") or t1_ar).strip(),
             "score": _safe_int(m.get("team1Score"), 0),
             "logo": t1.get("logo") or None,
         },
         "away": {
             "id": f"ww_{t2_id}" if t2_id else "",
-            "name": str(t2.get("name") or "").strip(),
-            "shortName": str(t2.get("shortName") or t2.get("name") or "").strip(),
+            "name": t2_en,
+            "nameEn": t2_en,
+            "nameAr": t2_ar,
+            "shortName": t2_en if t2_en != t2_ar else str(t2.get("shortName") or t2_ar).strip(),
             "score": _safe_int(m.get("team2Score"), 0),
             "logo": t2.get("logo") or None,
         },
@@ -514,12 +526,15 @@ def parse_winwin_standings(raw: Any, league_id: str) -> Dict[str, Any]:
                         continue
                     tid = str(t.get("teamId") or t.get("id") or "")
                     st_ind = t.get("standingStatus") if isinstance(t.get("standingStatus"), dict) else {}
+                    t_ar = str(t.get("name") or "").strip()
+                    t_en = english_team_name(t_ar, league_id=f"ww_{norm_lid}")
                     row = {
                         "pos": _safe_int(t.get("rank"), len(grp_rows) + 1),
                         "team_id": f"ww_{tid}" if tid else "",
                         "winwin_team_id": tid,
-                        "team_name": str(t.get("name") or "").strip(),
-                        "short_name": str(t.get("shortName") or t.get("name") or "").strip(),
+                        "team_name": t_en,
+                        "team_name_ar": t_ar,
+                        "short_name": t_en if t_en != t_ar else str(t.get("shortName") or t_ar).strip(),
                         "logo": t.get("logo") or None,
                         "played": _safe_int(t.get("played"), 0),
                         "wins": _safe_int(t.get("wins"), 0),
@@ -555,12 +570,12 @@ def merge_winwin_into_live(
     existing_matches: List[Dict[str, Any]],
     winwin_matches: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Append WinWin matches not already present in existing_matches."""
+    """Append WinWin matches not already present in existing_matches (multilingual canonical dedup)."""
     seen_ids = {str(m.get("id") or "") for m in existing_matches}
     seen_pairs = set()
     for m in existing_matches:
-        h = _norm_team_name((m.get("home") or {}).get("name", ""))
-        a = _norm_team_name((m.get("away") or {}).get("name", ""))
+        h = canonical_team_key((m.get("home") or {}).get("name", ""))
+        a = canonical_team_key((m.get("away") or {}).get("name", ""))
         if h and a:
             seen_pairs.add((h, a))
 
@@ -569,8 +584,8 @@ def merge_winwin_into_live(
         wid = str(wm.get("id") or "")
         if wid in seen_ids:
             continue
-        wh = _norm_team_name((wm.get("home") or {}).get("name", ""))
-        wa = _norm_team_name((wm.get("away") or {}).get("name", ""))
+        wh = canonical_team_key((wm.get("home") or {}).get("name", ""))
+        wa = canonical_team_key((wm.get("away") or {}).get("name", ""))
         if wh and wa and (wh, wa) in seen_pairs:
             continue
         seen_ids.add(wid)
@@ -1156,10 +1171,17 @@ class WinWinProvider:
                     }
                 )
 
+            dom_lid = ordered_leagues[0].get("canonical_id") if ordered_leagues else None
+            en_team_name = (
+                english_team_name(detected_team_name, league_id=dom_lid)
+                if detected_team_name
+                else None
+            )
             payload = {
                 "source": "winwin",
                 "team_id": f"ww_{norm_tid}",
-                "teamName": detected_team_name,
+                "teamName": en_team_name or detected_team_name,
+                "teamNameAr": detected_team_name,
                 "teamLogo": detected_team_logo,
                 "domesticLeague": ordered_leagues[0] if ordered_leagues else None,
                 "summary": sum_dict,
@@ -1201,10 +1223,13 @@ class WinWinProvider:
                     continue
                 ww_id = tid if tid.startswith("ww_") else f"ww_{tid}"
                 if ww_id not in teams_by_id:
+                    tname_en = english_team_name(tname, league_id=canon_lid)
                     teams_by_id[ww_id] = {
                         "id": ww_id,
-                        "name": tname,
-                        "shortName": tname,
+                        "name": tname_en,
+                        "nameEn": tname_en,
+                        "nameAr": tname,
+                        "shortName": tname_en,
                         "logo": t.get("logo") or None,
                         "league_id": lid,
                         "canonical_league_id": canon_lid,
@@ -1213,5 +1238,8 @@ class WinWinProvider:
         q = _norm_team_name(query)
         items = list(teams_by_id.values())
         if q:
-            items = [t for t in items if q in _norm_team_name(t["name"])]
+            items = [
+                t for t in items
+                if q in _norm_team_name(t["name"]) or q in _norm_team_name(t.get("nameAr") or "")
+            ]
         return {"source": "winwin", "count": len(items), "teams": items}

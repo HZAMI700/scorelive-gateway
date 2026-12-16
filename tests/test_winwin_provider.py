@@ -152,7 +152,8 @@ def test_winwin_endpoint_in_app(monkeypatch):
         body = r.json()
         assert body["source"] == "winwin"
         assert body["count"] == 1
-        assert body["matches"][0]["home"]["name"] == "الهلال"
+        assert body["matches"][0]["home"]["name"] == "Al Hilal"
+        assert body["matches"][0]["home"]["nameAr"] == "الهلال"
 
 
 def test_parse_winwin_standings():
