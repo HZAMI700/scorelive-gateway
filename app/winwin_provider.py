@@ -570,7 +570,8 @@ def merge_winwin_into_live(
     existing_matches: List[Dict[str, Any]],
     winwin_matches: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Append WinWin matches not already present in existing_matches (multilingual canonical dedup)."""
+    """Append Arabic/CAF/AFC WinWin matches not already present in existing_matches.
+    Never injects non-Arabic European WinWin cards when richer primary feeds exist."""
     seen_ids = {str(m.get("id") or "") for m in existing_matches}
     seen_pairs = set()
     for m in existing_matches:
@@ -578,11 +579,16 @@ def merge_winwin_into_live(
         a = canonical_team_key((m.get("away") or {}).get("name", ""))
         if h and a:
             seen_pairs.add((h, a))
+            seen_pairs.add((a, h))
 
     merged = list(existing_matches)
     for wm in winwin_matches:
         wid = str(wm.get("id") or "")
         if wid in seen_ids:
+            continue
+        lid_raw = _strip_ww_prefix(str(wm.get("league_id") or ""))
+        lname = str(wm.get("leagueName") or "")
+        if lid_raw not in _PRIORITY_ARABIC_LEAGUES and not _is_arabic_league(lname):
             continue
         wh = canonical_team_key((wm.get("home") or {}).get("name", ""))
         wa = canonical_team_key((wm.get("away") or {}).get("name", ""))
@@ -591,6 +597,7 @@ def merge_winwin_into_live(
         seen_ids.add(wid)
         if wh and wa:
             seen_pairs.add((wh, wa))
+            seen_pairs.add((wa, wh))
         merged.append(wm)
     return merged
 
@@ -1203,40 +1210,80 @@ class WinWinProvider:
             raise
 
     async def get_arabic_teams(self, query: str = "") -> Dict[str, Any]:
-        """Collects teams across priority Arabic leagues (cached) and filters by query."""
-        league_results = await asyncio.gather(
-            *(self.get_league_matches(lid) for lid in _PRIORITY_ARABIC_LEAGUES),
-            return_exceptions=True,
-        )
-        teams_by_id: Dict[str, Dict[str, Any]] = {}
-        for lr in league_results:
-            if not isinstance(lr, dict):
-                continue
-            lid = str(lr.get("league_id") or "")
-            canon_lid = str(lr.get("canonical_id") or resolve_canonical_league_id(lid))
-            for t in lr.get("teams") or []:
-                if not isinstance(t, dict):
+        """Collects teams across priority Arabic leagues (RAM-cached 30 min) and filters by query."""
+        cache_key = "ww_arabic_teams_all"
+        now = time.monotonic()
+        cached = self._cache.get(cache_key)
+        if cached is not None and now <= cached[0]:
+            all_items = cached[1].get("teams") or []
+        else:
+            league_results = await asyncio.gather(
+                *(self.get_league_matches(lid) for lid in _PRIORITY_ARABIC_LEAGUES),
+                return_exceptions=True,
+            )
+            standings_results = await asyncio.gather(
+                *(self.get_standings(lid) for lid in _PRIORITY_ARABIC_LEAGUES),
+                return_exceptions=True,
+            )
+            teams_by_id: Dict[str, Dict[str, Any]] = {}
+            for lr in league_results:
+                if not isinstance(lr, dict):
                     continue
-                tid = str(t.get("id") or "")
-                tname = str(t.get("name") or "").strip()
-                if not tid or not tname:
+                lid = str(lr.get("league_id") or "")
+                canon_lid = str(lr.get("canonical_id") or resolve_canonical_league_id(lid))
+                for t in lr.get("teams") or []:
+                    if not isinstance(t, dict):
+                        continue
+                    tid = str(t.get("id") or "")
+                    tname = str(t.get("name") or "").strip()
+                    if not tid or not tname:
+                        continue
+                    ww_id = tid if tid.startswith("ww_") else f"ww_{tid}"
+                    if ww_id not in teams_by_id:
+                        tname_en = english_team_name(tname, league_id=canon_lid)
+                        teams_by_id[ww_id] = {
+                            "id": ww_id,
+                            "name": tname_en,
+                            "nameEn": tname_en,
+                            "nameAr": tname,
+                            "shortName": tname_en,
+                            "logo": t.get("logo") or None,
+                            "league_id": lid,
+                            "canonical_league_id": canon_lid,
+                        }
+            for sr in standings_results:
+                if not isinstance(sr, dict):
                     continue
-                ww_id = tid if tid.startswith("ww_") else f"ww_{tid}"
-                if ww_id not in teams_by_id:
-                    tname_en = english_team_name(tname, league_id=canon_lid)
-                    teams_by_id[ww_id] = {
-                        "id": ww_id,
-                        "name": tname_en,
-                        "nameEn": tname_en,
-                        "nameAr": tname,
-                        "shortName": tname_en,
-                        "logo": t.get("logo") or None,
-                        "league_id": lid,
-                        "canonical_league_id": canon_lid,
-                    }
+                data = sr.get("data") if isinstance(sr.get("data"), dict) else {}
+                lid = str(data.get("league_id") or "")
+                canon_lid = resolve_canonical_league_id(lid)
+                for row in data.get("standings") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    tid = str(row.get("team_id") or "")
+                    tname_ar = str(row.get("team_name_ar") or row.get("team_name") or "").strip()
+                    tname_en = str(row.get("team_name") or "").strip()
+                    if not tid or not (tname_en or tname_ar):
+                        continue
+                    ww_id = tid if tid.startswith("ww_") else f"ww_{tid}"
+                    if ww_id not in teams_by_id:
+                        resolved_en = english_team_name(tname_ar or tname_en, league_id=canon_lid)
+                        teams_by_id[ww_id] = {
+                            "id": ww_id,
+                            "name": resolved_en,
+                            "nameEn": resolved_en,
+                            "nameAr": tname_ar or tname_en,
+                            "shortName": resolved_en,
+                            "logo": row.get("logo") or None,
+                            "league_id": lid,
+                            "canonical_league_id": canon_lid,
+                        }
+            all_items = list(teams_by_id.values())
+            if all_items:
+                self._cache[cache_key] = (now + self.TTL_TEAM, {"teams": all_items})
 
         q = _norm_team_name(query)
-        items = list(teams_by_id.values())
+        items = list(all_items)
         if q:
             items = [
                 t for t in items

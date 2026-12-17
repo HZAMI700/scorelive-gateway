@@ -216,7 +216,7 @@ class GatewayState:
             else asyncio.sleep(0, result=None)
         )
         ww_task = (
-            self.winwin.get_matches(live_only=True)
+            self.winwin.get_matches(arabic_only=True, live_only=True)
             if self.winwin is not None
             else asyncio.sleep(0, result=None)
         )
