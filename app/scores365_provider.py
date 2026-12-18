@@ -150,7 +150,7 @@ def _parse_minute_and_half(raw_time: Any, status_id: Any = None, period: Any = N
     p_str = str(period or "").strip().lower()
     if p_str in ("5", "p", "pen", "penalties", "shootout"):
         return None
-    if isinstance(status_id, int) and status_id in (12, 13, 14):
+    if isinstance(status_id, int) and status_id in (11, 12, 13, 14):
         return None
 
     s = str(raw_time or "").strip()
@@ -173,6 +173,8 @@ def _parse_minute_and_half(raw_time: Any, status_id: Any = None, period: Any = N
     if not m_num:
         return None
     minute = int(m_num.group(1))
+    if minute > 120:
+        return None
     if minute <= 0:
         minute = 1
 
@@ -183,7 +185,7 @@ def _parse_minute_and_half(raw_time: Any, status_id: Any = None, period: Any = N
         return (max(46, min(minute, 90)), 2)
     if p_str == "3" or status_id == 10:
         return (max(91, min(minute, 105)), 3)
-    if p_str == "4" or status_id == 11:
+    if p_str == "4":
         return (max(106, min(minute, 120)), 4)
 
     if minute <= 45:
@@ -415,22 +417,22 @@ def compute_momentum_and_xg(
         # Classify event weight (non-shot events + shot fallback when chartEvents had no shot that min)
         weight = 0.0
         is_shot_msg = False
-        if "penalty won" in tname or "penalty awarded" in low_c or "penalty" in title and "miss" not in title:
+        if "penalty won" in tname or "penalty awarded" in low_c or ("penalty" in title and "miss" not in title):
             weight = 14.0
-        elif "corner" in tname or "corner," in low_c or "corner kick" in low_c:
+        elif "corner" in tname or "corner," in low_c or "corner kick" in low_c or "from the corner" in low_c:
             weight = 4.5
         elif "post" in tname or "woodwork" in low_c or "crossbar" in low_c or "hits the post" in low_c:
             weight = 13.0
             is_shot_msg = True
-        elif "attempt saved" in tname or "shot on target" in low_c or "saves" in low_c or "double save" in low_c:
+        elif "attempt saved" in tname or "shot on target" in low_c or "saves" in low_c or "double save" in low_c or "tipped over" in low_c:
             weight = 9.0
             is_shot_msg = True
-        elif "attempt" in tname or "shot" in tname or "chance!" in low_c or "highlight" in tname:
+        elif "attempt" in tname or "shot" in tname or "chance!" in low_c or "highlight" in tname or "shoots" in low_c or "header" in low_c or "strike" in low_c or "close to" in low_c:
             weight = 5.0
             is_shot_msg = True
-        elif "free kick won" in tname or "dangerous" in low_c or "attacking" in low_c:
+        elif "free kick won" in tname or "free kick" in low_c or "dangerous" in low_c or "attacking" in low_c or "crosses into" in low_c or "into the box" in low_c:
             weight = 3.0
-        elif "offside" in tname or "foul" in tname:
+        elif "offside" in tname or "foul" in tname or "yellow card" in tname:
             weight = 1.2
         else:
             continue
@@ -522,11 +524,145 @@ def compute_momentum_and_xg(
         home_xg_total = round(cum_h, 2)
         away_xg_total = round(cum_a, 2)
 
-    # 7. Extract REAL Player Match Ratings (joined cleanly with `game.members`)
+    # 7. Extract REAL Player Match Ratings + Full Positioned Lineups + Penalty Shootout & Authoritative Events
     raw_home_ratings = _extract_side_ratings(hc, members_by_id)
     raw_away_ratings = _extract_side_ratings(ac, members_by_id)
     home_ratings = raw_away_ratings if swapped else raw_home_ratings
     away_ratings = raw_home_ratings if swapped else raw_away_ratings
+
+    raw_home_lu = _extract_side_lineup(hc, members_by_id)
+    raw_away_lu = _extract_side_lineup(ac, members_by_id)
+    home_lineup = raw_away_lu if swapped else raw_home_lu
+    away_lineup = raw_home_lu if swapped else raw_away_lu
+
+    # Detect penalty shootout score from `game.stages` and parse authoritative events (including shootout kicks!)
+    ended_on_penalties = False
+    home_penalties: Optional[int] = None
+    away_penalties: Optional[int] = None
+    for stg in game.get("stages") or []:
+        if not isinstance(stg, dict):
+            continue
+        sn = f"{stg.get('name') or ''} {stg.get('shortName') or ''}".lower()
+        if "penalt" in sn or stg.get("id") == 13:
+            ph = stg.get("homeCompetitorScore")
+            pa = stg.get("awayCompetitorScore")
+            if isinstance(ph, (int, float)) and isinstance(pa, (int, float)) and ph >= 0 and pa >= 0:
+                ended_on_penalties = True
+                home_penalties = int(pa) if swapped else int(ph)
+                away_penalties = int(ph) if swapped else int(pa)
+                break
+
+    if not ended_on_penalties:
+        st_txt = f"{game.get('statusText') or ''} {game.get('shortStatusText') or ''}".lower()
+        if "pen" in st_txt:
+            ended_on_penalties = True
+
+    structured_events: List[Dict[str, Any]] = []
+    for ev in game.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        ev_type_obj = ev.get("eventType") or {}
+        ev_type_id = ev_type_obj.get("id")
+        ev_type_name = str(ev_type_obj.get("name") or "").lower()
+        sub_type_name = str(ev_type_obj.get("subTypeName") or "").lower()
+        cid = ev.get("competitorId")
+        if cid == hc_id:
+            side = "away" if swapped else "home"
+        elif cid == ac_id:
+            side = "home" if swapped else "away"
+        else:
+            continue
+
+        pid = ev.get("playerId")
+        p_info = members_by_id.get(pid, {}) if isinstance(pid, int) else {}
+        p_name = str(p_info.get("name") or p_info.get("shortName") or "").strip()
+        if not p_name:
+            continue
+
+        extra_pids = ev.get("extraPlayers") or []
+        extra_name: Optional[str] = None
+        if isinstance(extra_pids, list) and extra_pids and isinstance(extra_pids[0], int):
+            ep_info = members_by_id.get(extra_pids[0], {})
+            en = str(ep_info.get("name") or ep_info.get("shortName") or "").strip()
+            if en:
+                extra_name = en
+
+        status_id = ev.get("statusId")
+        stage_id = ev.get("stageId")
+        gt = ev.get("gameTime")
+        is_shootout = (
+            (isinstance(status_id, int) and status_id in (11, 12, 13, 14))
+            or stage_id in (11, 13)
+            or (isinstance(gt, (int, float)) and gt > 120)
+            or "shootout" in sub_type_name
+            or str(ev.get("gameTimeDisplay") or "").upper() == "P"
+        )
+        added = ev.get("addedTime") or 0
+        pen_round = int(gt) - 120 if (is_shootout and isinstance(gt, (int, float)) and gt > 120) else 0
+        minute_val = (120 + max(1, pen_round)) if is_shootout else (int(gt) if isinstance(gt, (int, float)) else 0)
+        disp_min = (f"PEN {pen_round}" if pen_round > 0 else "PEN") if is_shootout else (
+            f"{int(gt)}+{int(added)}'" if (isinstance(gt, (int, float)) and added) else (
+                f"{int(gt)}'" if isinstance(gt, (int, float)) else str(ev.get("gameTimeDisplay") or "")
+            )
+        )
+
+        if is_shootout:
+            ended_on_penalties = True
+            scored = ev_type_id == 1 or ("goal" in ev_type_name and "miss" not in ev_type_name and "miss" not in sub_type_name)
+            structured_events.append({
+                "minute": minute_val,
+                "display_minute": disp_min,
+                "type": "goal" if scored else "penalty_miss",
+                "side": side,
+                "player": p_name,
+                "detail": "Penalty Scored" if scored else "Penalty Missed",
+                "is_penalty_shootout": True,
+            })
+        elif ev_type_id == 1 or "goal" in ev_type_name:
+            detail_val = extra_name
+            if "penalty" in sub_type_name:
+                detail_val = "Penalty"
+            elif "own" in sub_type_name:
+                detail_val = "Own Goal"
+            structured_events.append({
+                "minute": minute_val,
+                "display_minute": disp_min,
+                "type": "goal",
+                "side": side,
+                "player": p_name,
+                "detail": detail_val,
+                "is_penalty_shootout": False,
+            })
+        elif ev_type_id == 2 or "yellow" in ev_type_name:
+            structured_events.append({
+                "minute": minute_val,
+                "display_minute": disp_min,
+                "type": "yellow",
+                "side": side,
+                "player": p_name,
+                "detail": None,
+                "is_penalty_shootout": False,
+            })
+        elif ev_type_id == 3 or "red card" in ev_type_name:
+            structured_events.append({
+                "minute": minute_val,
+                "display_minute": disp_min,
+                "type": "red",
+                "side": side,
+                "player": p_name,
+                "detail": None,
+                "is_penalty_shootout": False,
+            })
+        elif ev_type_id == 1000 or "subst" in ev_type_name:
+            structured_events.append({
+                "minute": minute_val,
+                "display_minute": disp_min,
+                "type": "sub",
+                "side": side,
+                "player": p_name,
+                "detail": extra_name,
+                "is_penalty_shootout": False,
+            })
 
     def _avg_team_rating(items: List[Dict[str, Any]]) -> Optional[float]:
         starters = [p["rating"] for p in items if p.get("is_starter") and p.get("rating", 0) > 0]
@@ -562,11 +698,95 @@ def compute_momentum_and_xg(
         "home_xg": home_xg_total,
         "away_xg": away_xg_total,
         "markers": markers,
+        "events": structured_events,
+        "ended_on_penalties": ended_on_penalties,
+        "home_penalties": home_penalties,
+        "away_penalties": away_penalties,
+        "home_lineup": home_lineup,
+        "away_lineup": away_lineup,
         "home_ratings": home_ratings,
         "away_ratings": away_ratings,
         "home_team_rating": _avg_team_rating(home_ratings),
         "away_team_rating": _avg_team_rating(away_ratings),
         "motm": motm,
+    }
+
+
+def _map_365_position(pos_obj: Any, is_starter: bool) -> str:
+    if isinstance(pos_obj, dict):
+        pid = pos_obj.get("id")
+        pname = str(pos_obj.get("name") or "").lower()
+        if pid == 1 or "goal" in pname:
+            return "GK"
+        if pid == 2 or "defend" in pname or "back" in pname:
+            return "DEF"
+        if pid == 3 or "mid" in pname:
+            return "MID"
+        if pid == 4 or "forw" in pname or "strik" in pname or "attack" in pname or "wing" in pname:
+            return "FWD"
+    return "MID" if is_starter else "SUB"
+
+
+def _extract_side_lineup(
+    comp: Dict[str, Any],
+    members_by_id: Dict[int, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Extracts a complete, accurately positioned lineup from 365Scores (`yardFormation` + `position`)."""
+    lineups = comp.get("lineups") or {}
+    raw_members = lineups.get("members") or []
+    if not raw_members:
+        return None
+    formation = str(lineups.get("formation") or "").strip() or "4-3-3"
+
+    starters_raw: List[Tuple[int, float, Dict[str, Any]]] = []
+    subs: List[Dict[str, Any]] = []
+    for m in raw_members:
+        if not isinstance(m, dict):
+            continue
+        pid = m.get("id")
+        meta = members_by_id.get(pid, {}) if isinstance(pid, int) else {}
+        name = str(meta.get("name") or meta.get("shortName") or "").strip()
+        if not name:
+            continue
+        status = m.get("status")
+        is_starter = status == 1
+        pos = _map_365_position(m.get("position") or m.get("formation"), is_starter)
+        jersey = meta.get("jerseyNumber")
+        number = int(jersey) if isinstance(jersey, int) and jersey > 0 else 0
+        rating = _safe_float(m.get("ranking"), 0.0)
+        if rating < 0 or rating > 10:
+            rating = 0.0
+        yard = m.get("yardFormation") or {}
+        y_line = int(yard.get("line") or (1 if pos == "GK" else (2 if pos == "DEF" else (3 if pos == "MID" else 4))))
+        y_side = _safe_float(yard.get("fieldSide"), 50.0)
+        if pos == "GK":
+            y_line = 0  # Guarantee GK is ALWAYS slot #1!
+
+        player_dict = {
+            "id": str(pid or name),
+            "name": name,
+            "short_name": str(meta.get("shortName") or name).strip(),
+            "number": number,
+            "position": pos,
+            "rating": round(rating, 1),
+            "is_captain": bool(m.get("isCaptain") or meta.get("isCaptain")),
+        }
+        if is_starter:
+            starters_raw.append((y_line, y_side, player_dict))
+        elif status in (2, 3):
+            subs.append(player_dict)
+
+    if len(starters_raw) < 7:
+        return None
+    starters_raw.sort(key=lambda t: (t[0], t[1]))
+    starters: List[Dict[str, Any]] = []
+    for idx, (_yl, _ys, p) in enumerate(starters_raw[:11]):
+        p["formation_place"] = idx + 1
+        starters.append(p)
+    return {
+        "formation": formation,
+        "starters": starters,
+        "subs": subs,
     }
 
 
@@ -891,3 +1111,107 @@ class Scores365Provider:
         if len(self._match_cache) > 400:
             self._match_cache.pop(next(iter(self._match_cache)))
         self._match_cache[key] = (time.monotonic(), ttl, payload)
+
+    async def get_lineups(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Returns accurately positioned lineups + formations from 365Scores."""
+        res = await self.get_match_momentum(home=home, away=away, date_str=date_str)
+        h_lu = res.get("home_lineup")
+        a_lu = res.get("away_lineup")
+        if res.get("found") and (h_lu or a_lu):
+            return {
+                "source": "365scores",
+                "found": True,
+                "home": h_lu or {"formation": "4-3-3", "starters": [], "subs": []},
+                "away": a_lu or {"formation": "4-3-3", "starters": [], "subs": []},
+            }
+        return {
+            "source": "365scores",
+            "found": False,
+            "home": {"formation": "4-3-3", "starters": [], "subs": []},
+            "away": {"formation": "4-3-3", "starters": [], "subs": []},
+        }
+
+    async def get_h2h(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetches verified H2H meetings from 365Scores (`/web/games/h2h/`)."""
+        ck = f"h2h365|{_norm_team(home)}|{_norm_team(away)}"
+        now = time.monotonic()
+        cached = self._match_cache.get(ck)
+        if cached and now - cached[0] < cached[1]:
+            return cached[2]
+
+        target_dt = datetime.now(timezone.utc)
+        if date_str:
+            for fmt in ("%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"):
+                try:
+                    target_dt = datetime.strptime(date_str[:10], fmt).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+
+        empty = {"source": "365scores", "found": False, "meetings": []}
+        try:
+            games, comps = await self._fetch_window_games(
+                target_dt - timedelta(days=2),
+                target_dt + timedelta(days=2),
+            )
+            matched = self._match_candidate(games, comps, home=home, away=away)
+            if matched is None:
+                self._store_match_cache(ck, 300.0, empty)
+                return empty
+            gid, _is_swapped = matched
+            if self._client is None:
+                await self.start()
+            assert self._client is not None
+            resp = await self._client.get(
+                f"{SCORES365_BASE}/web/games/h2h/?appTypeId=5&langId=1&gameId={gid}"
+            )
+            if resp.status_code != 200:
+                return empty
+            data = resp.json() or {}
+            comp_map = {
+                int(c["id"]): str(c.get("name") or "")
+                for c in (data.get("competitions") or [])
+                if isinstance(c, dict) and isinstance(c.get("id"), int)
+            }
+            raw_h2h = (data.get("game") or {}).get("h2hGames") or []
+            meetings: List[Dict[str, Any]] = []
+            for m in raw_h2h:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("statusGroup") != 4:
+                    continue
+                hc = m.get("homeCompetitor") or {}
+                ac = m.get("awayCompetitor") or {}
+                hs = hc.get("score")
+                as_ = ac.get("score")
+                if not isinstance(hs, (int, float)) or not isinstance(as_, (int, float)) or hs < 0 or as_ < 0:
+                    continue
+                st_str = str(m.get("startTime") or "")[:10]
+                meetings.append({
+                    "date": st_str,
+                    "home_name": str(hc.get("name") or ""),
+                    "away_name": str(ac.get("name") or ""),
+                    "home_score": int(hs),
+                    "away_score": int(as_),
+                    "competition": comp_map.get(m.get("competitionId"), "Head-to-Head") or "Head-to-Head",
+                })
+            result = {
+                "source": "365scores",
+                "found": bool(meetings),
+                "meetings": meetings,
+            }
+            self._store_match_cache(ck, 3600.0, result)
+            return result
+        except Exception as exc:
+            logger.warning("365Scores H2H lookup failed for %s vs %s: %s", home, away, exc)
+            return empty

@@ -69,17 +69,24 @@ class Score24H2HProvider:
         if self._client is None:
             await self.start()
         assert self._client is not None
-        resp = await self._client.get(
-            f"{SCORE24_BASE}/ls5/livescore.jsp",
-            params={"partner": "score24", "lang": "eng"},
+        import asyncio
+        # Fetch today, yesterday (-1), and tomorrow (+1) so recent/upcoming fixtures are always indexed!
+        resps = await asyncio.gather(
+            self._client.get(f"{SCORE24_BASE}/ls5/livescore.jsp", params={"partner": "score24", "lang": "eng"}),
+            self._client.get(f"{SCORE24_BASE}/ls5/livescore.jsp", params={"partner": "score24", "lang": "eng", "day": "-1"}),
+            self._client.get(f"{SCORE24_BASE}/ls5/livescore.jsp", params={"partner": "score24", "lang": "eng", "day": "1"}),
+            return_exceptions=True,
         )
-        if resp.status_code != 200:
+        combined_html = "\n".join(
+            r.text for r in resps if isinstance(r, httpx.Response) and r.status_code == 200
+        )
+        if not combined_html:
             return []
         entries: List[Dict[str, str]] = []
         # Extract openCompare('t1','t2','leagueId') inside football rows
         for m in re.finditer(
             r"openCompare\('(\d+)','(\d+)','(\d+)'\);[^\"']*\"[^>]*>([^<]+)</a>",
-            resp.text,
+            combined_html,
             re.IGNORECASE,
         ):
             t1, t2, lid, name1 = m.group(1), m.group(2), m.group(3), m.group(4).strip()

@@ -187,6 +187,10 @@ class FlashscoreMobiProvider:
                 is_gk = "(G)" in raw_name
                 is_cap = "(C)" in raw_name
                 clean_name = re.sub(r"\s*\([GC]\)\s*", "", raw_name).strip()
+                # Convert Flashscore "Surname F." format into "F. Surname" so surname is always last!
+                m_rev = re.match(r"^(.+?)\s+([A-Z]\.(?:\s*[A-Z]\.)?)$", clean_name)
+                if m_rev:
+                    clean_name = f"{m_rev.group(2)} {m_rev.group(1)}".strip()
                 if not clean_name:
                     continue
                 pos = "GK" if is_gk else ("MID" if is_starter else "SUB")
@@ -197,9 +201,14 @@ class FlashscoreMobiProvider:
                         "number": num,
                         "position": pos,
                         "is_captain": is_cap,
-                        "formation_place": (idx + 1) if is_starter else None,
+                        "formation_place": 1 if (is_starter and is_gk) else ((idx + 2) if is_starter else None),
                     }
                 )
+            if is_starter and players:
+                # Guarantee GK is ALWAYS slot 1 and re-index 1..N cleanly
+                players.sort(key=lambda p: (0 if p["position"] == "GK" else 1, p["formation_place"] or 99))
+                for i, p in enumerate(players):
+                    p["formation_place"] = i + 1
             return players
 
         if len(tables) >= 4:
@@ -419,9 +428,14 @@ class FlashscoreMobiProvider:
                 if tag_match:
                     body = body[: tag_match.start()].strip()
 
-                # Determine side (`home` or `away`) using team tag match (e.g. [RMA] -> Real Madrid, [REA] -> Real Avila)
+                # Determine side (`home` or `away`) using explicit CSS class first, then team tag
+                inc_cls = " ".join(inc.get("class") or []).lower()
                 side = "home"
-                if team_code:
+                if any(k in inc_cls for k in ("away", "fr", "right", "p2")):
+                    side = "away"
+                elif any(k in inc_cls for k in ("home", "fl", "left", "p1")):
+                    side = "home"
+                elif team_code:
                     tc_up = team_code.upper()
                     def _tag_score(team_str: str) -> int:
                         s = unicodedata.normalize("NFKD", team_str or "")

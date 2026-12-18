@@ -1081,6 +1081,15 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
+        # 1. Prefer 365Scores (exact real formation, GK/DEF/MID/FWD positions, full names & ratings!)
+        if state.scores365 is not None:
+            try:
+                s365 = await state.scores365.get_lineups(home=home, away=away, date_str=date)
+                if s365.get("found"):
+                    return JSONResponse(content=s365)
+            except Exception as exc:
+                logger.warning("365Scores lineup fallback failed: %s", exc)
+        # 2. Fallback to Flashscore.mobi (with GK slot 1 & fixed surname order)
         if state.flashscore is not None:
             try:
                 fs = await state.flashscore.get_lineups(home=home, away=away, date_str=date)
@@ -1109,21 +1118,50 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
-        if state.flashscore is not None:
+        merged: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        sources_used: List[str] = []
+
+        def _add_meetings(src: str, items: List[Dict[str, Any]]) -> None:
+            added_any = False
+            for m in items:
+                k = f"{str(m.get('date') or '')[:10]}|{m.get('home_score')}-{m.get('away_score')}"
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    merged.append(m)
+                    added_any = True
+            if added_any:
+                sources_used.append(src)
+
+        if state.scores365 is not None:
+            try:
+                s365 = await state.scores365.get_h2h(home=home, away=away, date_str=date)
+                if s365.get("found") and s365.get("meetings"):
+                    _add_meetings("365scores", s365["meetings"])
+            except Exception as exc:
+                logger.warning("365Scores H2H fallback failed: %s", exc)
+        if state.flashscore is not None and len(merged) < 5:
             try:
                 fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
                 if fs.get("found") and fs.get("meetings"):
-                    return JSONResponse(content=fs)
+                    _add_meetings("flashscore", fs["meetings"])
             except Exception as exc:
                 logger.warning("Flashscore H2H fallback failed: %s", exc)
-        if state.score24 is not None:
+        if state.score24 is not None and len(merged) < 5:
             try:
                 s24 = await state.score24.get_h2h(home=home, away=away)
                 if s24.get("found") and s24.get("meetings"):
-                    return JSONResponse(content=s24)
+                    _add_meetings("score24", s24["meetings"])
             except Exception as exc:
                 logger.warning("Score24 H2H fallback failed: %s", exc)
-        return JSONResponse(content={"source": "none", "found": False, "meetings": []})
+        merged.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
+        return JSONResponse(
+            content={
+                "source": "+".join(sources_used) if sources_used else "none",
+                "found": bool(merged),
+                "meetings": merged,
+            }
+        )
 
     @app.get("/fallback/momentum")
     async def fallback_momentum(
