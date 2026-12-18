@@ -303,10 +303,10 @@ class GatewayState:
         return payload
 
     async def _live_snapshot_loop(self) -> None:
-        """Continuously refreshes the RAM live snapshot every 15 seconds so `/live`
+        """Continuously refreshes the RAM live snapshot every 25 seconds so `/live`
         answers in <20ms and `/live/stream` pushes score/minute changes in real time."""
-        # Small initial delay so startup finishes cleanly
-        await asyncio.sleep(1.5)
+        # Wait 12s after startup so Render's readiness /health check passes immediately
+        await asyncio.sleep(12.0)
         while True:
             try:
                 await self.refresh_live_snapshot()
@@ -314,7 +314,7 @@ class GatewayState:
                 raise
             except Exception as exc:
                 logger.debug("Live snapshot loop error (%s)", type(exc).__name__)
-            await asyncio.sleep(15.0)
+            await asyncio.sleep(25.0)
 
 
 def create_app(
