@@ -50,9 +50,14 @@ class GatewayState:
         self.score24: Optional[Score24H2HProvider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
+        self._live_snapshot_task: Optional[asyncio.Task[None]] = None
         self._search_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
         self._last_live_snapshot: Dict[int, Tuple[str, Optional[int], Optional[int], str]] = {}
         self._live_seq: int = 1000
+        self._cached_live_payload: Optional[Dict[str, Any]] = None
+        self._cached_live_ts: float = 0.0
+        self._cached_live_sig: str = ""
+        self._live_sse_queues: set[asyncio.Queue[str]] = set()
 
     @property
     def uses_espn(self) -> bool:
@@ -99,9 +104,11 @@ class GatewayState:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
             self._espn_poll_task = asyncio.create_task(self._poll_espn_live_loop())
+        if self._injected_client is None and self._injected_espn_client is None:
+            self._live_snapshot_task = asyncio.create_task(self._live_snapshot_loop())
 
     async def stop(self) -> None:
-        for task in (self._poll_task, self._espn_poll_task):
+        for task in (self._poll_task, self._espn_poll_task, self._live_snapshot_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -209,6 +216,93 @@ class GatewayState:
                 raise
             except Exception as exc:
                 logger.debug("Fallback poll tick failed (%s)", type(exc).__name__)
+
+    async def refresh_live_snapshot(self) -> Dict[str, Any]:
+        """Fetches merged FotMob + WinWin live matches, enriches unknown Arabic team names
+        via Wikidata (cached), updates RAM snapshot, and broadcasts diffs to SSE clients."""
+        from app.canonical import has_arabic_chars, resolve_english_name_wikidata
+
+        fm_task = (
+            self.fotmob.get_live()
+            if self.fotmob is not None
+            else asyncio.sleep(0, result=None)
+        )
+        ww_task = (
+            self.winwin.get_matches(arabic_only=True, live_only=True)
+            if self.winwin is not None
+            else asyncio.sleep(0, result=None)
+        )
+        fm_res, ww_res = await asyncio.gather(fm_task, ww_task, return_exceptions=True)
+        matches: List[Dict[str, Any]] = []
+        if isinstance(fm_res, dict):
+            matches.extend(fm_res.get("matches") or [])
+        if isinstance(ww_res, dict):
+            matches = merge_winwin_into_live(matches, ww_res.get("matches") or [])
+
+        # Enrich any remaining Arabic team names in live matches via cached Wikidata lookup
+        if self.espn_client is not None:
+            for m in matches:
+                lid = str(m.get("league_id") or "")
+                for side in ("home", "away"):
+                    team = m.get(side)
+                    if isinstance(team, dict) and has_arabic_chars(str(team.get("name") or "")):
+                        en_name = await resolve_english_name_wikidata(
+                            str(team.get("name") or ""),
+                            self.espn_client,
+                            league_id=lid,
+                        )
+                        if en_name and not has_arabic_chars(en_name):
+                            team["name"] = en_name
+                            team["nameEn"] = en_name
+                            team["shortName"] = en_name
+
+        ts_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        payload = {"count": len(matches), "matches": matches, "ts": ts_iso}
+        sig = json.dumps(
+            [
+                (
+                    m.get("id"),
+                    (m.get("home") or {}).get("score"),
+                    (m.get("away") or {}).get("score"),
+                    (m.get("status") or {}).get("minute"),
+                    (m.get("status") or {}).get("finished"),
+                )
+                for m in matches
+            ],
+            separators=(",", ":"),
+        )
+        changed = sig != self._cached_live_sig
+        self._cached_live_payload = payload
+        self._cached_live_ts = time.monotonic()
+        self._cached_live_sig = sig
+
+        if changed and self._live_sse_queues:
+            frame = f"event: snapshot\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            for q in list(self._live_sse_queues):
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(frame)
+                except asyncio.QueueFull:
+                    pass
+        return payload
+
+    async def _live_snapshot_loop(self) -> None:
+        """Continuously refreshes the RAM live snapshot every 15 seconds so `/live`
+        answers in <20ms and `/live/stream` pushes score/minute changes in real time."""
+        # Small initial delay so startup finishes cleanly
+        await asyncio.sleep(1.5)
+        while True:
+            try:
+                await self.refresh_live_snapshot()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Live snapshot loop error (%s)", type(exc).__name__)
+            await asyncio.sleep(15.0)
 
 
 def create_app(
@@ -713,25 +807,51 @@ def create_app(
     async def fotmob_live() -> JSONResponse:
         if state.fotmob is None and state.winwin is None:
             raise HTTPException(status_code=503, detail="Live providers not initialized")
-        fm_task = (
-            state.fotmob.get_live()
-            if state.fotmob is not None
-            else asyncio.sleep(0, result=None)
+        # Zero-wait RAM fast path when background 15s snapshot is fresh (<45s)
+        if state._cached_live_payload is not None and (time.monotonic() - state._cached_live_ts) < 45.0:
+            return JSONResponse(content=state._cached_live_payload)
+        try:
+            payload = await state.refresh_live_snapshot()
+            return JSONResponse(content=payload)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Live data unavailable: {exc}") from exc
+
+    @app.get("/live/stream")
+    async def live_matches_sse(request: Request) -> StreamingResponse:
+        """Real-time Server-Sent Events stream pushing live match snapshots & score/minute diffs."""
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+        state._live_sse_queues.add(queue)
+
+        async def event_gen():
+            try:
+                # Immediately emit current RAM snapshot (or fetch once if cold)
+                snap = state._cached_live_payload
+                if snap is None:
+                    try:
+                        snap = await state.refresh_live_snapshot()
+                    except Exception:
+                        snap = {"count": 0, "matches": [], "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+                yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        frame = await asyncio.wait_for(queue.get(), timeout=20.0)
+                        yield frame
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                state._live_sse_queues.discard(queue)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
-        ww_task = (
-            state.winwin.get_matches(live_only=True)
-            if state.winwin is not None
-            else asyncio.sleep(0, result=None)
-        )
-        fm_res, ww_res = await asyncio.gather(fm_task, ww_task, return_exceptions=True)
-        if isinstance(fm_res, Exception) and isinstance(ww_res, Exception):
-            raise HTTPException(status_code=503, detail=f"Live data unavailable: {fm_res}")
-        matches: List[Dict[str, Any]] = []
-        if isinstance(fm_res, dict):
-            matches.extend(fm_res.get("matches") or [])
-        if isinstance(ww_res, dict):
-            matches = merge_winwin_into_live(matches, ww_res.get("matches") or [])
-        return JSONResponse(content={"count": len(matches), "matches": matches})
 
     @app.get("/winwin/matches")
     async def winwin_matches(
@@ -948,28 +1068,21 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Player details unavailable: {exc}") from exc
 
+
     @app.get("/fallback/lineups")
     async def fallback_lineups(
         home: str = Query(..., min_length=2),
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
-        """Unified lineup fallback: Flashscore.mobi -> WinWin (never creates duplicate match cards)."""
         if state.flashscore is not None:
             try:
                 fs = await state.flashscore.get_lineups(home=home, away=away, date_str=date)
                 if fs.get("found"):
                     return JSONResponse(content=fs)
             except Exception as exc:
-                logger.warning("Flashscore lineup fallback failed for %s vs %s: %s", home, away, exc)
-        return JSONResponse(
-            content={
-                "source": "none",
-                "found": False,
-                "home": {"starters": [], "subs": []},
-                "away": {"starters": [], "subs": []},
-            }
-        )
+                logger.warning("Flashscore lineup fallback failed: %s", exc)
+        return JSONResponse(content={"source": "none", "found": False, "home": {"starters": [], "subs": []}, "away": {"starters": [], "subs": []}})
 
     @app.get("/fallback/match-extra")
     async def fallback_match_extra(
@@ -977,25 +1090,12 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
-        """Unified Flashscore.mobi deep match bundle: real xG & 30+ stats, timeline events + assists,
-        last-5 team form for both clubs, and H2H meetings."""
         if state.flashscore is not None:
             try:
-                data = await state.flashscore.get_match_extra(home=home, away=away, date_str=date)
-                return JSONResponse(content=data)
+                return JSONResponse(content=await state.flashscore.get_match_extra(home=home, away=away, date_str=date))
             except Exception as exc:
-                logger.warning("Flashscore match-extra failed for %s vs %s: %s", home, away, exc)
-        return JSONResponse(
-            content={
-                "source": "none",
-                "found": False,
-                "stats": [],
-                "events": [],
-                "home_form": [],
-                "away_form": [],
-                "h2h": [],
-            }
-        )
+                logger.warning("Flashscore match-extra failed: %s", exc)
+        return JSONResponse(content={"source": "none", "found": False, "stats": [], "events": [], "home_form": [], "away_form": [], "h2h": []})
 
     @app.get("/fallback/h2h")
     async def fallback_h2h(
@@ -1003,21 +1103,20 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
-        """Unified H2H fallback: Flashscore.mobi -> Score24.com."""
         if state.flashscore is not None:
             try:
                 fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
                 if fs.get("found") and fs.get("meetings"):
                     return JSONResponse(content=fs)
             except Exception as exc:
-                logger.warning("Flashscore H2H fallback failed for %s vs %s: %s", home, away, exc)
+                logger.warning("Flashscore H2H fallback failed: %s", exc)
         if state.score24 is not None:
             try:
                 s24 = await state.score24.get_h2h(home=home, away=away)
                 if s24.get("found") and s24.get("meetings"):
                     return JSONResponse(content=s24)
             except Exception as exc:
-                logger.warning("Score24 H2H fallback failed for %s vs %s: %s", home, away, exc)
+                logger.warning("Score24 H2H fallback failed: %s", exc)
         return JSONResponse(content={"source": "none", "found": False, "meetings": []})
 
     return app
