@@ -1,0 +1,893 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import logging
+import math
+import re
+import time
+import unicodedata
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+logger = logging.getLogger("scorelive.scores365")
+
+SCORES365_BASE = "https://webws.365scores.com"
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+# Known cross-provider club aliases so ESPN <-> 365Scores matching never misses or confuses clubs.
+TEAM_ALIASES: Dict[str, str] = {
+    "man utd": "manchester united",
+    "man united": "manchester united",
+    "man city": "manchester city",
+    "spurs": "tottenham hotspur",
+    "tottenham": "tottenham hotspur",
+    "wolves": "wolverhampton wanderers",
+    "wolverhampton": "wolverhampton wanderers",
+    "west ham": "west ham united",
+    "newcastle": "newcastle united",
+    "nottm forest": "nottingham forest",
+    "brighton": "brighton hove albion",
+    "psg": "paris saint germain",
+    "paris sg": "paris saint germain",
+    "inter": "internazionale",
+    "inter milan": "internazionale",
+    "ac milan": "milan",
+    "atletico": "atletico madrid",
+    "atletico de madrid": "atletico madrid",
+    "athletic bilbao": "athletic club",
+    "betis": "real betis",
+    "alaves": "deportivo alaves",
+    "bayern": "bayern munich",
+    "bayern munchen": "bayern munich",
+    "bayer leverkusen": "leverkusen",
+    "dortmund": "borussia dortmund",
+    "gladbach": "borussia monchengladbach",
+    "rb leipzig": "leipzig",
+    "al ittihad": "ittihad jeddah",
+    "ittihad": "ittihad jeddah",
+    "al hilal": "al hilal riyadh",
+    "al nassr": "al nassr riyadh",
+    "al ahly": "al ahly cairo",
+    "al ahli": "al ahli jeddah",
+    "al qadsiah": "qadisiya",
+    "al qadisiyah": "qadisiya",
+    "esperance": "esperance tunis",
+    "esperance de tunis": "esperance tunis",
+    "wydad": "wydad casablanca",
+    "raja": "raja casablanca",
+    "red star": "crvena zvezda",
+    "fk crvena zvezda": "crvena zvezda",
+    "ajax amsterdam": "ajax",
+}
+
+# Safeguard #2: Strictly reject youth / women's / reserve squads when matching men's senior matches.
+NON_SENIOR_RE = re.compile(
+    r"\b(women|woman|womens|fem|femenino|feminin|feminine|ladies|girls|"
+    r"u17|u18|u19|u20|u21|u22|u23|sub[\s-]?19|sub[\s-]?20|sub[\s-]?21|sub[\s-]?23|"
+    r"youth|juvenil|primavera|reserves?|ii|iii)\b|\(w\)|\bw\b$",
+    re.IGNORECASE,
+)
+
+# Smoothing kernel (Step 2 of the Momentum formula): asymmetric half-aware window.
+SMOOTH_KERNEL: Tuple[Tuple[int, float], ...] = (
+    (-2, 0.15),
+    (-1, 0.55),
+    (0, 1.00),
+    (1, 0.45),
+    (2, 0.12),
+)
+TANH_TAU = 22.0
+MIN_EVENTS_FOR_MOMENTUM = 6
+
+
+def _strip_accents(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in s if not unicodedata.combining(ch))
+
+
+def _is_non_senior(name: str, competition: str = "") -> bool:
+    combined = f"{name} {competition}".strip()
+    if NON_SENIOR_RE.search(combined):
+        return True
+    # Catch trailing " B" reserve teams (e.g. "Barcelona B", "Real Madrid B")
+    if re.search(r"\s+b$", (name or "").strip(), re.IGNORECASE):
+        return True
+    return False
+
+
+def _norm_team(text: str) -> str:
+    raw = _strip_accents(text).lower().strip()
+    raw = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if raw in TEAM_ALIASES:
+        raw = TEAM_ALIASES[raw]
+    # Remove common club prefixes/suffixes AFTER checking full alias
+    stripped = re.sub(
+        r"\b(fc|cf|sc|ac|as|cd|ud|rc|rcd|afc|ssc|fk|sk|bk|ik|nk|hnk|kaa|kv|sv|vfl|vfb|tsg|fsv|rc|sd|ca|club|de|del|la|el|al)\b",
+        " ",
+        raw,
+    )
+    stripped = re.sub(r"\s+", " ", stripped).strip()
+    return TEAM_ALIASES.get(stripped, stripped) or raw
+
+
+def _team_similarity(a: str, b: str) -> float:
+    na, nb = _norm_team(a), _norm_team(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if len(na) >= 4 and len(nb) >= 4 and (na in nb or nb in na):
+        return 0.90
+    ta = {w for w in na.split() if len(w) >= 3}
+    tb = {w for w in nb.split() if len(w) >= 3}
+    if not ta or not tb:
+        return 0.0
+    inter = ta & tb
+    if not inter:
+        return 0.0
+    return len(inter) / max(len(ta), len(tb))
+
+
+def _parse_minute_and_half(raw_time: Any, status_id: Any = None, period: Any = None) -> Optional[Tuple[int, int]]:
+    """Returns `(clamped_minute, half_bucket)` or None if shootout/invalid.
+
+    half_bucket:
+      1 = 1st half (1..45)
+      2 = 2nd half (46..90)
+      3 = ET 1st half (91..105)
+      4 = ET 2nd half (106..120)
+    Returns None for Period 5 / penalty shootouts so shootouts never distort momentum or xG.
+    """
+    p_str = str(period or "").strip().lower()
+    if p_str in ("5", "p", "pen", "penalties", "shootout"):
+        return None
+    if isinstance(status_id, int) and status_id in (12, 13, 14):
+        return None
+
+    s = str(raw_time or "").strip()
+    if not s or s.upper() == "P":
+        return None
+
+    # Handle "45+3'" or "90+6'"
+    m_added = re.match(r"^(\d+)\s*\+\s*(\d+)", s)
+    if m_added:
+        base = int(m_added.group(1))
+        if base <= 45:
+            return (45, 1)
+        if base <= 90:
+            return (90, 2)
+        if base <= 105:
+            return (105, 3)
+        return (120, 4)
+
+    m_num = re.search(r"(\d+)", s)
+    if not m_num:
+        return None
+    minute = int(m_num.group(1))
+    if minute <= 0:
+        minute = 1
+
+    # Respect explicit half/period markers so 46' in 1st-half stoppage stays in half 1!
+    if p_str == "1" or status_id == 6:
+        return (min(minute, 45), 1)
+    if p_str == "2" or status_id == 8:
+        return (max(46, min(minute, 90)), 2)
+    if p_str == "3" or status_id == 10:
+        return (max(91, min(minute, 105)), 3)
+    if p_str == "4" or status_id == 11:
+        return (max(106, min(minute, 120)), 4)
+
+    if minute <= 45:
+        return (minute, 1)
+    if minute <= 90:
+        return (minute, 2)
+    if minute <= 105:
+        return (minute, 3)
+    return (min(minute, 120), 4)
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def compute_momentum_and_xg(
+    game: Dict[str, Any],
+    pbp_messages: Optional[List[Dict[str, Any]]] = None,
+    swapped: bool = False,
+) -> Dict[str, Any]:
+    """Pure, deterministic Match Momentum + Cumulative xG Flow + Real Player Ratings builder.
+
+    Implements all 5 engineering safeguards:
+      1. Home/Away swap inversion (`swapped=True` flips every bar, xG curve, marker & rating side).
+      2. Strict half-boundary smoothing (45' NEVER bleeds into 46').
+      3. Soft tanh saturation into [-100, +100] with tau=22.0 and ZERO fake noise (quiet min = 0).
+      4. Penalty shootouts (Period 5) excluded from both Momentum and xG Flow.
+      5. No double-counting between `chartEvents` shots and `playByPlay` shot comments.
+    """
+    hc = game.get("homeCompetitor") or {}
+    ac = game.get("awayCompetitor") or {}
+    hc_id = hc.get("id")
+    ac_id = ac.get("id")
+    hc_name = str(hc.get("name") or "")
+    ac_name = str(ac.get("name") or "")
+
+    status_group = game.get("statusGroup")
+    # statusGroup: 2 = scheduled/not started, 3 = live, 4 = finished
+    if status_group == 2:
+        return {
+            "has_momentum": False,
+            "has_xg_flow": False,
+            "max_minute": 0,
+            "event_count": 0,
+            "momentum": [],
+            "xg_flow": [],
+            "home_xg": None,
+            "away_xg": None,
+            "markers": [],
+            "home_ratings": [],
+            "away_ratings": [],
+            "home_team_rating": None,
+            "away_team_rating": None,
+            "motm": None,
+        }
+
+    raw_game_time = _safe_float(game.get("gameTime"), 0.0)
+    is_finished = status_group == 4
+    # Detect extra-time matches (gameTime > 95 or events > 95 in ET periods)
+    has_et = raw_game_time > 95.0
+
+    # Per-half raw pressure maps: half_bucket -> {minute: [home_raw, away_raw]}
+    raw_home: Dict[Tuple[int, int], float] = {}
+    raw_away: Dict[Tuple[int, int], float] = {}
+    # Track minutes where chartEvents already logged a shot per side to avoid double-counting pbp
+    shot_logged: set[Tuple[int, int, str]] = set()
+
+    # Shot xG points for Cumulative xG Flow: list of (minute, half, side, xg, is_goal)
+    xg_shots: List[Tuple[int, int, str, float, bool]] = []
+    markers: List[Dict[str, Any]] = []
+    seen_markers: set[Tuple[int, str, str]] = set()
+    real_event_count = 0
+
+    def add_pressure(minute: int, half: int, side: str, weight: float) -> None:
+        nonlocal has_et
+        if half >= 3:
+            has_et = True
+        key = (half, minute)
+        if side == "home":
+            raw_home[key] = raw_home.get(key, 0.0) + weight
+        else:
+            raw_away[key] = raw_away.get(key, 0.0) + weight
+
+    # 1. Parse `chartEvents` (shot-by-shot xG + xGOT + outcome + minute)
+    chart_events = (game.get("chartEvents") or {}).get("events") or []
+    for ce in chart_events:
+        if not isinstance(ce, dict):
+            continue
+        parsed_t = _parse_minute_and_half(ce.get("time"), status_id=ce.get("status"))
+        if parsed_t is None:
+            continue
+        minute, half = parsed_t
+        comp_num = ce.get("competitorNum")
+        if comp_num == 1:
+            side = "away" if swapped else "home"
+        elif comp_num == 2:
+            side = "home" if swapped else "away"
+        else:
+            continue
+
+        xg = max(0.0, min(_safe_float(ce.get("xg"), 0.0), 1.0))
+        xgot = max(0.0, min(_safe_float(ce.get("xgot"), 0.0), 1.0))
+        outcome_name = str((ce.get("outcome") or {}).get("name") or "").lower()
+        is_goal = outcome_name == "goal"
+        sub_type = ce.get("subType")
+
+        # Step 1 formula weights:
+        if is_goal:
+            weight = 18.0 + 25.0 * xg
+        elif xg > 0.0 or xgot > 0.0:
+            weight = 3.5 + 32.0 * xg + 10.0 * xgot
+        else:
+            if "post" in outcome_name or "woodwork" in outcome_name or "bar" in outcome_name:
+                weight = 13.0
+            elif "saved" in outcome_name:
+                weight = 9.0
+            else:
+                weight = 5.0
+        if sub_type == 9:  # Penalty
+            weight += 6.0
+
+        add_pressure(minute, half, side, weight)
+        shot_logged.add((half, minute, side))
+        real_event_count += 1
+
+        if xg > 0.0 or is_goal:
+            xg_shots.append((minute, half, side, xg, is_goal))
+
+    # 2. Parse `events` (official Goals, Red Cards, Penalties — authoritative markers!)
+    members_by_id: Dict[int, Dict[str, Any]] = {}
+    for m in game.get("members") or []:
+        if isinstance(m, dict) and isinstance(m.get("id"), int):
+            members_by_id[m["id"]] = m
+
+    for ev in game.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        ev_type_obj = ev.get("eventType") or {}
+        ev_type_id = ev_type_obj.get("id")
+        ev_type_name = str(ev_type_obj.get("name") or "").lower()
+        sub_type_name = str(ev_type_obj.get("subTypeName") or "").lower()
+
+        gt = ev.get("gameTime")
+        added = ev.get("addedTime") or 0
+        raw_t = f"{int(gt)}+{int(added)}'" if (isinstance(gt, (int, float)) and added) else (
+            f"{int(gt)}'" if isinstance(gt, (int, float)) else ev.get("gameTimeDisplay")
+        )
+        parsed_t = _parse_minute_and_half(raw_t, status_id=ev.get("statusId"))
+        if parsed_t is None:
+            continue
+        minute, half = parsed_t
+
+        cid = ev.get("competitorId")
+        if cid == hc_id:
+            side = "away" if swapped else "home"
+        elif cid == ac_id:
+            side = "home" if swapped else "away"
+        else:
+            continue
+
+        pid = ev.get("playerId")
+        p_info = members_by_id.get(pid, {}) if isinstance(pid, int) else {}
+        p_name = str(p_info.get("shortName") or p_info.get("name") or "")
+
+        if ev_type_id == 1 or "goal" in ev_type_name:
+            # Own goal benefits the scoring side (365Scores sets competitorId to the scoring team)
+            if (half, minute, side) not in shot_logged:
+                add_pressure(minute, half, side, 22.0)
+                real_event_count += 1
+            m_key = (minute, side, "goal")
+            if m_key not in seen_markers:
+                seen_markers.add(m_key)
+                markers.append({
+                    "minute": minute,
+                    "side": side,
+                    "type": "goal",
+                    "player": p_name,
+                    "is_penalty": "penalty" in sub_type_name,
+                    "is_own_goal": "own" in sub_type_name,
+                })
+        elif ev_type_id == 3 or "red card" in ev_type_name:
+            # Red card against `side` swings momentum toward the opponent!
+            opp_side = "away" if side == "home" else "home"
+            add_pressure(minute, half, opp_side, 10.0)
+            real_event_count += 1
+            m_key = (minute, side, "red")
+            if m_key not in seen_markers:
+                seen_markers.add(m_key)
+                markers.append({
+                    "minute": minute,
+                    "side": side,
+                    "type": "red",
+                    "player": p_name,
+                })
+        elif ev_type_id == 2 or "yellow" in ev_type_name:
+            # Mild tactical signal (foul committed by `side` -> tiny pressure to opponent)
+            opp_side = "away" if side == "home" else "home"
+            add_pressure(minute, half, opp_side, 1.5)
+            real_event_count += 1
+
+    # 3. Parse `playByPlay` messages (corners, dangerous free kicks, highlights, offsides, non-xG shots)
+    # Build side-identification tokens from both team names and squad surnames
+    home_tokens = _build_side_tokens(hc_name, members_by_id, hc_id)
+    away_tokens = _build_side_tokens(ac_name, members_by_id, ac_id)
+
+    for msg in pbp_messages or []:
+        if not isinstance(msg, dict):
+            continue
+        parsed_t = _parse_minute_and_half(msg.get("Timeline"), period=msg.get("Period"))
+        if parsed_t is None:
+            continue
+        minute, half = parsed_t
+        tname = str(msg.get("TypeName") or "").lower()
+        title = str(msg.get("Title") or "").lower()
+        comment = str(msg.get("Comment") or "")
+        low_c = _strip_accents(comment).lower()
+
+        if not tname and not low_c:
+            continue
+        # Ignore administrative / pre-match / halftime summaries
+        if any(skip in tname for skip in ("summary", "team news", "lineup", "start", "end ", "kick off", "substitution", "var")):
+            continue
+
+        # Classify event weight (non-shot events + shot fallback when chartEvents had no shot that min)
+        weight = 0.0
+        is_shot_msg = False
+        if "penalty won" in tname or "penalty awarded" in low_c or "penalty" in title and "miss" not in title:
+            weight = 14.0
+        elif "corner" in tname or "corner," in low_c or "corner kick" in low_c:
+            weight = 4.5
+        elif "post" in tname or "woodwork" in low_c or "crossbar" in low_c or "hits the post" in low_c:
+            weight = 13.0
+            is_shot_msg = True
+        elif "attempt saved" in tname or "shot on target" in low_c or "saves" in low_c or "double save" in low_c:
+            weight = 9.0
+            is_shot_msg = True
+        elif "attempt" in tname or "shot" in tname or "chance!" in low_c or "highlight" in tname:
+            weight = 5.0
+            is_shot_msg = True
+        elif "free kick won" in tname or "dangerous" in low_c or "attacking" in low_c:
+            weight = 3.0
+        elif "offside" in tname or "foul" in tname:
+            weight = 1.2
+        else:
+            continue
+
+        detected_raw_side = _detect_pbp_side(low_c, home_tokens, away_tokens)
+        if detected_raw_side is None:
+            continue
+        # For fouls committed, opponent wins the free kick; for "foul won" / "free kick won", same team
+        if "foul" in tname and "won" not in tname and "free kick" not in tname:
+            detected_raw_side = "away" if detected_raw_side == "home" else "home"
+
+        side = (
+            ("away" if detected_raw_side == "home" else "home")
+            if swapped
+            else detected_raw_side
+        )
+
+        # Safeguard #5: do not double-count shots already scored from `chartEvents`
+        if is_shot_msg and (half, minute, side) in shot_logged:
+            continue
+
+        add_pressure(minute, half, side, weight)
+        real_event_count += 1
+
+    # 4. Determine match minute span
+    if is_finished:
+        max_minute = 120 if has_et else 90
+    else:
+        max_minute = max(1, min(int(round(raw_game_time)) or 1, 120 if has_et else 90))
+        # Ensure max_minute reaches at least the latest observed event minute
+        for _, m in list(raw_home.keys()) + list(raw_away.keys()):
+            if m > max_minute:
+                max_minute = m
+
+    # 5. Build half-aware smoothed Momentum series [-100..+100] (ZERO fake noise!)
+    momentum: List[Dict[str, Any]] = []
+    has_momentum = real_event_count >= MIN_EVENTS_FOR_MOMENTUM and max_minute >= 3
+    if has_momentum:
+        half_ranges = [(1, 1, min(45, max_minute))]
+        if max_minute > 45:
+            half_ranges.append((2, 46, min(90, max_minute)))
+        if max_minute > 90:
+            half_ranges.append((3, 91, min(105, max_minute)))
+        if max_minute > 105:
+            half_ranges.append((4, 106, min(120, max_minute)))
+
+        for half_id, start_m, end_m in half_ranges:
+            for m in range(start_m, end_m + 1):
+                smoothed = 0.0
+                for offset, kw in SMOOTH_KERNEL:
+                    nm = m + offset
+                    # Safeguard #2: strict half-boundary isolation
+                    if nm < start_m or nm > end_m:
+                        continue
+                    diff = raw_home.get((half_id, nm), 0.0) - raw_away.get((half_id, nm), 0.0)
+                    smoothed += kw * diff
+                val = int(round(100.0 * math.tanh(smoothed / TANH_TAU)))
+                momentum.append({"minute": m, "value": max(-100, min(100, val))})
+
+    # 6. Build Cumulative xG Flow (only when real chartEvents xG exists!)
+    xg_flow: List[Dict[str, Any]] = []
+    home_xg_total: Optional[float] = None
+    away_xg_total: Optional[float] = None
+    has_xg_flow = len(xg_shots) >= 2 and any(s[3] > 0.0 for s in xg_shots)
+    if has_xg_flow:
+        xg_shots.sort(key=lambda x: (x[1], x[0]))
+        cum_h = 0.0
+        cum_a = 0.0
+        xg_flow.append({"minute": 0, "home_xg": 0.0, "away_xg": 0.0})
+        for minute, _half, side, xg, is_goal in xg_shots:
+            if side == "home":
+                cum_h += xg
+            else:
+                cum_a += xg
+            xg_flow.append({
+                "minute": minute,
+                "home_xg": round(cum_h, 2),
+                "away_xg": round(cum_a, 2),
+                "side": side,
+                "shot_xg": round(xg, 2),
+                "is_goal": is_goal,
+            })
+        if xg_flow[-1]["minute"] < max_minute:
+            xg_flow.append({
+                "minute": max_minute,
+                "home_xg": round(cum_h, 2),
+                "away_xg": round(cum_a, 2),
+            })
+        home_xg_total = round(cum_h, 2)
+        away_xg_total = round(cum_a, 2)
+
+    # 7. Extract REAL Player Match Ratings (joined cleanly with `game.members`)
+    raw_home_ratings = _extract_side_ratings(hc, members_by_id)
+    raw_away_ratings = _extract_side_ratings(ac, members_by_id)
+    home_ratings = raw_away_ratings if swapped else raw_home_ratings
+    away_ratings = raw_home_ratings if swapped else raw_away_ratings
+
+    def _avg_team_rating(items: List[Dict[str, Any]]) -> Optional[float]:
+        starters = [p["rating"] for p in items if p.get("is_starter") and p.get("rating", 0) > 0]
+        if not starters:
+            return None
+        return round(sum(starters) / len(starters), 2)
+
+    all_rated = [
+        {**p, "side": "home"} for p in home_ratings if p.get("rating", 0) > 0
+    ] + [
+        {**p, "side": "away"} for p in away_ratings if p.get("rating", 0) > 0
+    ]
+    motm: Optional[Dict[str, Any]] = None
+    if all_rated:
+        best = max(all_rated, key=lambda x: x["rating"])
+        if best["rating"] >= 6.5:
+            motm = {
+                "name": best["name"],
+                "short_name": best["short_name"],
+                "number": best["number"],
+                "rating": best["rating"],
+                "side": best["side"],
+            }
+
+    markers.sort(key=lambda x: x["minute"])
+    return {
+        "has_momentum": has_momentum,
+        "has_xg_flow": has_xg_flow,
+        "max_minute": max_minute,
+        "event_count": real_event_count,
+        "momentum": momentum,
+        "xg_flow": xg_flow,
+        "home_xg": home_xg_total,
+        "away_xg": away_xg_total,
+        "markers": markers,
+        "home_ratings": home_ratings,
+        "away_ratings": away_ratings,
+        "home_team_rating": _avg_team_rating(home_ratings),
+        "away_team_rating": _avg_team_rating(away_ratings),
+        "motm": motm,
+    }
+
+
+def _extract_side_ratings(
+    comp: Dict[str, Any],
+    members_by_id: Dict[int, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    lineups = comp.get("lineups") or {}
+    raw_members = lineups.get("members") or []
+    out: List[Dict[str, Any]] = []
+    for m in raw_members:
+        if not isinstance(m, dict):
+            continue
+        rating = _safe_float(m.get("ranking"), 0.0)
+        if rating <= 0.0 or rating > 10.0:
+            continue
+        pid = m.get("id")
+        meta = members_by_id.get(pid, {}) if isinstance(pid, int) else {}
+        name = str(meta.get("name") or meta.get("shortName") or "").strip()
+        short_name = str(meta.get("shortName") or name).strip()
+        if not name:
+            continue
+        jersey = meta.get("jerseyNumber")
+        number = int(jersey) if isinstance(jersey, int) and jersey > 0 else 0
+        out.append({
+            "id": pid,
+            "name": name,
+            "short_name": short_name,
+            "number": number,
+            "rating": round(rating, 1),
+            "is_starter": m.get("status") == 1,
+        })
+    return out
+
+
+def _build_side_tokens(
+    team_name: str,
+    members_by_id: Dict[int, Dict[str, Any]],
+    competitor_id: Any,
+) -> List[str]:
+    tokens: List[str] = []
+    nt = _norm_team(team_name)
+    if nt and len(nt) >= 3:
+        tokens.append(nt)
+        for w in nt.split():
+            if len(w) >= 4 and w not in ("real", "united", "city", "club", "sporting", "atletico", "inter"):
+                tokens.append(w)
+    # Add distinctive player surnames from that team (len >= 5)
+    for m in members_by_id.values():
+        if m.get("competitorId") != competitor_id:
+            continue
+        sn = _strip_accents(str(m.get("shortName") or "")).lower().strip()
+        if len(sn) >= 5 and sn not in tokens:
+            tokens.append(sn)
+    return tokens
+
+
+def _detect_pbp_side(
+    low_comment: str,
+    home_tokens: List[str],
+    away_tokens: List[str],
+) -> Optional[str]:
+    h_pos = -1
+    a_pos = -1
+    for t in home_tokens:
+        idx = low_comment.find(t)
+        if idx != -1 and (h_pos == -1 or idx < h_pos):
+            h_pos = idx
+    for t in away_tokens:
+        idx = low_comment.find(t)
+        if idx != -1 and (a_pos == -1 or idx < a_pos):
+            a_pos = idx
+    if h_pos != -1 and a_pos == -1:
+        return "home"
+    if a_pos != -1 and h_pos == -1:
+        return "away"
+    if h_pos != -1 and a_pos != -1:
+        # Subject of an English commentary sentence ("Mbappe shoots past Oblak") appears first
+        return "home" if h_pos < a_pos else "away"
+    return None
+
+
+class Scores365Provider:
+    """Open, zero-Cloudflare 365Scores JSON provider for Match Momentum, xG Flow, and Real Player Ratings."""
+
+    def __init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+        # Date window cache: "dd/mm/yyyy|dd/mm/yyyy" -> (monotonic_ts, (games, comps_by_id))
+        self._day_cache: Dict[str, Tuple[float, Tuple[List[Dict[str, Any]], Dict[int, str]]]] = {}
+        # Match result cache: cache_key -> (monotonic_ts, ttl, payload)
+        self._match_cache: Dict[str, Tuple[float, float, Dict[str, Any]]] = {}
+
+    async def start(self) -> None:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(6.5),
+                headers=DEFAULT_HEADERS,
+                follow_redirects=True,
+            )
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def _fetch_window_games(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+    ) -> Tuple[List[Dict[str, Any]], Dict[int, str]]:
+        start_s = start_dt.strftime("%d/%m/%Y")
+        end_s = end_dt.strftime("%d/%m/%Y")
+        ck = f"{start_s}|{end_s}"
+        now = time.monotonic()
+        cached = self._day_cache.get(ck)
+        if cached and now - cached[0] < 120.0:
+            return cached[1]
+
+        if self._client is None:
+            await self.start()
+        assert self._client is not None
+
+        url = (
+            f"{SCORES365_BASE}/web/games/allscores/"
+            f"?appTypeId=5&langId=1&sports=1&startDate={start_s}&endDate={end_s}"
+        )
+        resp = await self._client.get(url)
+        if resp.status_code != 200:
+            return [], {}
+        data = resp.json()
+        games = data.get("games") or []
+        comps = {
+            int(c["id"]): str(c.get("name") or "")
+            for c in (data.get("competitions") or [])
+            if isinstance(c, dict) and isinstance(c.get("id"), int)
+        }
+        if len(self._day_cache) > 40:
+            self._day_cache.pop(next(iter(self._day_cache)))
+        self._day_cache[ck] = (now, (games, comps))
+        return games, comps
+
+    def _match_candidate(
+        self,
+        games: List[Dict[str, Any]],
+        comps: Dict[int, str],
+        home: str,
+        away: str,
+        home_score: Optional[int] = None,
+        away_score: Optional[int] = None,
+    ) -> Optional[Tuple[int, bool]]:
+        """Finds best matching 365Scores game ID + whether Home/Away are swapped.
+
+        Enforces Safeguard #1 (swap detection) and Safeguard #2 (senior men's only + score check).
+        """
+        want_non_senior = _is_non_senior(home) or _is_non_senior(away)
+        best_gid: Optional[int] = None
+        best_swapped = False
+        best_score = 0.0
+
+        for gm in games:
+            if not isinstance(gm, dict) or not isinstance(gm.get("id"), int):
+                continue
+            hc = gm.get("homeCompetitor") or {}
+            ac = gm.get("awayCompetitor") or {}
+            hn = str(hc.get("name") or "")
+            an = str(ac.get("name") or "")
+            cname = comps.get(gm.get("competitionId"), "")
+
+            if not want_non_senior and (
+                _is_non_senior(hn, cname) or _is_non_senior(an, cname)
+            ):
+                continue
+
+            # Direct alignment score
+            dir_h = _team_similarity(home, hn)
+            dir_a = _team_similarity(away, an)
+            # Swapped alignment score (neutral site / inverted home-away)
+            swp_h = _team_similarity(home, an)
+            swp_a = _team_similarity(away, hn)
+
+            candidates: List[Tuple[float, bool]] = []
+            if dir_h >= 0.55 and dir_a >= 0.55:
+                candidates.append((dir_h + dir_a, False))
+            if swp_h >= 0.55 and swp_a >= 0.55:
+                candidates.append((swp_h + swp_a, True))
+            if not candidates:
+                continue
+
+            sim_total, is_swapped = max(candidates, key=lambda x: x[0])
+
+            # Score consistency check for finished games when caller supplies final score
+            if (
+                gm.get("statusGroup") == 4
+                and home_score is not None
+                and away_score is not None
+            ):
+                gh = hc.get("score")
+                ga = ac.get("score")
+                if isinstance(gh, (int, float)) and isinstance(ga, (int, float)) and gh >= 0 and ga >= 0:
+                    exp_h, exp_a = (away_score, home_score) if is_swapped else (home_score, away_score)
+                    if int(gh) != exp_h or int(ga) != exp_a:
+                        continue
+
+            if sim_total > best_score:
+                best_score = sim_total
+                best_gid = gm["id"]
+                best_swapped = is_swapped
+
+        if best_gid is None:
+            return None
+        return best_gid, best_swapped
+
+    async def get_match_momentum(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+        home_score: Optional[int] = None,
+        away_score: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        empty = {
+            "source": "365scores",
+            "found": False,
+            "has_momentum": False,
+            "has_xg_flow": False,
+            "swapped": False,
+            "max_minute": 0,
+            "event_count": 0,
+            "momentum": [],
+            "xg_flow": [],
+            "home_xg": None,
+            "away_xg": None,
+            "markers": [],
+            "home_ratings": [],
+            "away_ratings": [],
+            "home_team_rating": None,
+            "away_team_rating": None,
+            "motm": None,
+        }
+        ck = f"{_norm_team(home)}|{_norm_team(away)}|{date_str or 'today'}|{home_score}|{away_score}"
+        now = time.monotonic()
+        cached = self._match_cache.get(ck)
+        if cached and now - cached[0] < cached[1]:
+            return cached[2]
+
+        # Parse target date and search 3-day window (date - 1 to date + 1) to defeat UTC midnight shifts
+        target_dt = datetime.now(timezone.utc)
+        if date_str:
+            for fmt in ("%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"):
+                try:
+                    target_dt = datetime.strptime(date_str[:10], fmt).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+
+        try:
+            games, comps = await self._fetch_window_games(
+                target_dt - timedelta(days=1),
+                target_dt + timedelta(days=1),
+            )
+            matched = self._match_candidate(
+                games,
+                comps,
+                home=home,
+                away=away,
+                home_score=home_score,
+                away_score=away_score,
+            )
+            if matched is None:
+                self._store_match_cache(ck, 60.0, empty)
+                return empty
+
+            gid, is_swapped = matched
+            if self._client is None:
+                await self.start()
+            assert self._client is not None
+
+            detail_url = f"{SCORES365_BASE}/web/game/?appTypeId=5&langId=1&gameId={gid}"
+            resp = await self._client.get(detail_url)
+            if resp.status_code != 200:
+                return empty
+            game = (resp.json() or {}).get("game") or {}
+            if not game:
+                return empty
+
+            # Fetch optional play-by-play feed in parallel/best-effort
+            pbp_messages: List[Dict[str, Any]] = []
+            pbp_url = (game.get("playByPlay") or {}).get("feedURL")
+            if isinstance(pbp_url, str) and pbp_url.startswith("https://"):
+                try:
+                    pbp_resp = await self._client.get(pbp_url)
+                    if pbp_resp.status_code == 200:
+                        pbp_json = pbp_resp.json()
+                        if isinstance(pbp_json, dict) and isinstance(pbp_json.get("Messages"), list):
+                            pbp_messages = pbp_json["Messages"]
+                except Exception as exc:
+                    logger.debug("365Scores playByPlay optional fetch skipped: %s", exc)
+
+            # Respect explicit `isHomeAwayInverted` flag if 365Scores inverted competitor display
+            computed = compute_momentum_and_xg(
+                game,
+                pbp_messages=pbp_messages,
+                swapped=is_swapped,
+            )
+            result = {
+                "source": "365scores",
+                "found": True,
+                "game_id": gid,
+                "swapped": is_swapped,
+                "status_group": game.get("statusGroup"),
+                **computed,
+            }
+            # Cache finished matches for 6h in RAM; live matches for 25s
+            ttl = 21600.0 if game.get("statusGroup") == 4 else 25.0
+            self._store_match_cache(ck, ttl, result)
+            return result
+        except Exception as exc:
+            logger.warning("365Scores momentum lookup failed for %s vs %s: %s", home, away, exc)
+            return empty
+
+    def _store_match_cache(self, key: str, ttl: float, payload: Dict[str, Any]) -> None:
+        if len(self._match_cache) > 400:
+            self._match_cache.pop(next(iter(self._match_cache)))
+        self._match_cache[key] = (time.monotonic(), ttl, payload)

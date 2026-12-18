@@ -21,6 +21,7 @@ from app.espn_provider import EspnProvider
 from app.flashscore_provider import FlashscoreMobiProvider
 from app.fotmob_provider import FotMobLiveProvider
 from app.score24_provider import Score24H2HProvider
+from app.scores365_provider import Scores365Provider
 from app.security import verify_sofascore_signature
 from app.winwin_provider import WinWinProvider, merge_winwin_into_live
 
@@ -48,6 +49,7 @@ class GatewayState:
         self.winwin: Optional[WinWinProvider] = None
         self.flashscore: Optional[FlashscoreMobiProvider] = None
         self.score24: Optional[Score24H2HProvider] = None
+        self.scores365: Optional[Scores365Provider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
@@ -100,6 +102,8 @@ class GatewayState:
         await self.flashscore.start()
         self.score24 = Score24H2HProvider()
         await self.score24.start()
+        self.scores365 = Scores365Provider()
+        await self.scores365.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -127,6 +131,8 @@ class GatewayState:
             await self.flashscore.close()
         if self.score24 is not None:
             await self.score24.close()
+        if self.scores365 is not None:
+            await self.scores365.close()
 
     async def _poll_espn_live_loop(self) -> None:
         """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
@@ -1118,6 +1124,40 @@ def create_app(
             except Exception as exc:
                 logger.warning("Score24 H2H fallback failed: %s", exc)
         return JSONResponse(content={"source": "none", "found": False, "meetings": []})
+
+    @app.get("/fallback/momentum")
+    async def fallback_momentum(
+        home: str = Query(..., min_length=2),
+        away: str = Query(..., min_length=2),
+        date: Optional[str] = Query(default=None),
+        home_score: Optional[int] = Query(default=None),
+        away_score: Optional[int] = Query(default=None),
+    ) -> JSONResponse:
+        if state.scores365 is not None:
+            try:
+                payload = await state.scores365.get_match_momentum(
+                    home=home,
+                    away=away,
+                    date_str=date,
+                    home_score=home_score,
+                    away_score=away_score,
+                )
+                return JSONResponse(content=payload)
+            except Exception as exc:
+                logger.warning("365Scores momentum endpoint failed: %s", exc)
+        return JSONResponse(
+            content={
+                "source": "none",
+                "found": False,
+                "has_momentum": False,
+                "has_xg_flow": False,
+                "momentum": [],
+                "xg_flow": [],
+                "markers": [],
+                "home_ratings": [],
+                "away_ratings": [],
+            }
+        )
 
     return app
 
