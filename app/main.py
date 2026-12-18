@@ -18,6 +18,7 @@ from app.broadcaster import LiveBroadcaster
 from app.canonical import CANONICAL_LEAGUES, REVIEW_LOG, lookup_canonical_league
 from app.config import GatewaySettings
 from app.espn_provider import EspnProvider
+from app.filgoal_provider import FilGoalH2HProvider
 from app.flashscore_provider import FlashscoreMobiProvider
 from app.fotmob_provider import FotMobLiveProvider
 from app.score24_provider import Score24H2HProvider
@@ -50,6 +51,7 @@ class GatewayState:
         self.flashscore: Optional[FlashscoreMobiProvider] = None
         self.score24: Optional[Score24H2HProvider] = None
         self.scores365: Optional[Scores365Provider] = None
+        self.filgoal: Optional[FilGoalH2HProvider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
@@ -104,6 +106,8 @@ class GatewayState:
         await self.score24.start()
         self.scores365 = Scores365Provider()
         await self.scores365.start()
+        self.filgoal = FilGoalH2HProvider()
+        await self.filgoal.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -133,6 +137,8 @@ class GatewayState:
             await self.score24.close()
         if self.scores365 is not None:
             await self.scores365.close()
+        if self.filgoal is not None:
+            await self.filgoal.close()
 
     async def _poll_espn_live_loop(self) -> None:
         """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
@@ -1183,6 +1189,13 @@ def create_app(
                     _add_meetings("365scores", s365["meetings"])
             except Exception as exc:
                 logger.warning("365Scores H2H fallback failed: %s", exc)
+        if state.filgoal is not None and len(merged) < 8:
+            try:
+                fg = await state.filgoal.get_h2h(home=home, away=away, date_str=date)
+                if fg.get("found") and fg.get("meetings"):
+                    _add_meetings("filgoal", fg["meetings"])
+            except Exception as exc:
+                logger.warning("FilGoal H2H fallback failed: %s", exc)
         if state.flashscore is not None and len(merged) < 6:
             try:
                 fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
