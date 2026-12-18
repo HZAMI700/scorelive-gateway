@@ -971,6 +971,32 @@ def create_app(
             }
         )
 
+    @app.get("/fallback/match-extra")
+    async def fallback_match_extra(
+        home: str = Query(..., min_length=2),
+        away: str = Query(..., min_length=2),
+        date: Optional[str] = Query(default=None),
+    ) -> JSONResponse:
+        """Unified Flashscore.mobi deep match bundle: real xG & 30+ stats, timeline events + assists,
+        last-5 team form for both clubs, and H2H meetings."""
+        if state.flashscore is not None:
+            try:
+                data = await state.flashscore.get_match_extra(home=home, away=away, date_str=date)
+                return JSONResponse(content=data)
+            except Exception as exc:
+                logger.warning("Flashscore match-extra failed for %s vs %s: %s", home, away, exc)
+        return JSONResponse(
+            content={
+                "source": "none",
+                "found": False,
+                "stats": [],
+                "events": [],
+                "home_form": [],
+                "away_form": [],
+                "h2h": [],
+            }
+        )
+
     @app.get("/fallback/h2h")
     async def fallback_h2h(
         home: str = Query(..., min_length=2),

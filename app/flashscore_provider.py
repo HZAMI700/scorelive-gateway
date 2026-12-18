@@ -307,3 +307,242 @@ class FlashscoreMobiProvider:
         }
         self._detail_cache[cache_key] = (now, result)
         return result
+
+    async def get_match_extra(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetches deep Flashscore.mobi match data in one unified cached bundle:
+        - Deep statistics (real xG, xGOT, Big chances, Passes, Possession, Shots, Box touches)
+        - Timeline events (Goals with Assists, Yellow/Red cards, Substitutions)
+        - Last 5 Team Form matches for BOTH home and away teams (even minor cup clubs!)
+        - Head-to-head meetings
+        """
+        cache_key = f"extra:{_norm(home)}:{_norm(away)}:{date_str or ''}"
+        now = time.monotonic()
+        cached = self._detail_cache.get(cache_key)
+        if cached and now - cached[0] < 90.0:
+            return cached[1]
+
+        mid = await self.find_match_id(home, away, date_str)
+        if not mid:
+            return {
+                "source": "flashscore",
+                "found": False,
+                "stats": [],
+                "events": [],
+                "home_form": [],
+                "away_form": [],
+                "h2h": [],
+            }
+
+        if self._client is None:
+            await self.start()
+        assert self._client is not None
+
+        import asyncio
+
+        r_sum, r_stats, r_h2h = await asyncio.gather(
+            self._client.get(f"{MOBI_BASE}/match/{mid}/"),
+            self._client.get(f"{MOBI_BASE}/match/{mid}/?t=stats"),
+            self._client.get(f"{MOBI_BASE}/match/{mid}/?t=h2h"),
+            return_exceptions=True,
+        )
+
+        # Detect if Flashscore lists sides reversed compared to caller
+        reversed_sides = False
+        fs_home_name = home
+        fs_away_name = away
+        if isinstance(r_sum, httpx.Response) and r_sum.status_code == 200:
+            s_sum = BeautifulSoup(r_sum.text, "html.parser")
+            h3 = s_sum.find("h3")
+            if h3:
+                h3_txt = h3.get_text(" ", strip=True)
+                if " - " in h3_txt:
+                    p0, p1 = h3_txt.split(" - ", 1)
+                    fs_home_name, fs_away_name = p0.strip(), p1.strip()
+                    if _team_match(fs_home_name, away) and _team_match(fs_away_name, home):
+                        reversed_sides = True
+        else:
+            s_sum = None
+
+        # 1. Deep Stats (`?t=stats`, deduplicated by label keeping first/top occurrence)
+        stats: List[Dict[str, str]] = []
+        if isinstance(r_stats, httpx.Response) and r_stats.status_code == 200:
+            s_stats = BeautifulSoup(r_stats.text, "html.parser")
+            seen_labels: set[str] = set()
+            for row in s_stats.find_all("div", class_="statisticsMobi"):
+                parts = [t.strip() for t in row.stripped_strings if t.strip()]
+                if len(parts) < 3:
+                    continue
+                hv, label, av = parts[0], parts[1], parts[-1]
+                lk = label.lower()
+                if lk in seen_labels:
+                    continue
+                seen_labels.add(lk)
+                if reversed_sides:
+                    hv, av = av, hv
+                stats.append({"label": label, "home": hv, "away": av})
+
+        # 2. Timeline Events (`/` summary incidents: Goals + Assists, Cards, Substitutions)
+        events: List[Dict[str, Any]] = []
+        if s_sum is not None:
+            home_tag = _norm(fs_home_name)[:3].upper()
+            away_tag = _norm(fs_away_name)[:3].upper()
+            for inc in s_sum.find_all("div", class_="incident"):
+                time_el = inc.find("p", class_="time")
+                icon_el = inc.find("p", class_="icon")
+                if not time_el or not icon_el:
+                    continue
+                min_raw = time_el.get_text(strip=True)
+                mm = re.search(r"(\d+)", min_raw)
+                minute = int(mm.group(1)) if mm else 0
+                icon_cls = " ".join(icon_el.get("class") or []).lower()
+                if "ball" in icon_cls or "goal" in icon_cls:
+                    ev_type = "goal"
+                elif "y-card" in icon_cls and "yr-card" not in icon_cls:
+                    ev_type = "yellow"
+                elif "r-card" in icon_cls or "yr-card" in icon_cls:
+                    ev_type = "red"
+                elif "substitution" in icon_cls or "sub" in icon_cls:
+                    ev_type = "sub"
+                else:
+                    continue
+
+                # Extract raw text after time & icon
+                full_txt = inc.get_text(" ", strip=True)
+                body = re.sub(r"^\d+(?:\+\d+)?'\s*", "", full_txt).strip()
+                tag_match = re.search(r"\[([A-Z0-9]{2,5})\]\s*$", body)
+                team_code = tag_match.group(1) if tag_match else ""
+                if tag_match:
+                    body = body[: tag_match.start()].strip()
+
+                # Determine side (`home` or `away`) using team tag match (e.g. [RMA] -> Real Madrid, [REA] -> Real Avila)
+                side = "home"
+                if team_code:
+                    tc_up = team_code.upper()
+                    def _tag_score(team_str: str) -> int:
+                        s = unicodedata.normalize("NFKD", team_str or "")
+                        s = "".join(ch for ch in s if not unicodedata.combining(ch)).upper()
+                        words = re.findall(r"[A-Z]+", s)
+                        joined = "".join(words)
+                        cands = set()
+                        if joined:
+                            cands.add(joined[:3])
+                        if len(words) >= 2:
+                            cands.add(words[0][0] + words[1][:2])
+                            cands.add(words[0][:2] + words[1][0])
+                            cands.add("".join(w[0] for w in words[:3]))
+                            cands.add(words[-1][:3])
+                        if tc_up in cands:
+                            return 10
+                        # Character-in-order subsequence match score
+                        pos = 0
+                        for ch in tc_up:
+                            idx = joined.find(ch, pos)
+                            if idx < 0:
+                                return 0
+                            pos = idx + 1
+                        return 4
+                    score_h = _tag_score(fs_home_name)
+                    score_a = _tag_score(fs_away_name)
+                    if score_a > score_h:
+                        side = "away"
+                if reversed_sides:
+                    side = "away" if side == "home" else "home"
+
+                assist_or_out: Optional[str] = None
+                sub_out_el = inc.find("span", class_="substitution-out")
+                if sub_out_el is not None:
+                    assist_or_out = sub_out_el.get_text(strip=True).strip("() ")
+                    body = body.replace(sub_out_el.get_text(strip=True), "").strip()
+                else:
+                    pm = re.search(r"\(([^()]{2,})\)", body)
+                    if pm:
+                        cand = pm.group(1).strip()
+                        if cand.lower() not in ("pen.", "penalty", "o.g.", "own goal"):
+                            assist_or_out = cand
+                        body = re.sub(r"\([^()]*\)", "", body).strip()
+
+                player_name = re.sub(r"\s+", " ", body).strip(" ()-")
+                if not player_name:
+                    continue
+                events.append(
+                    {
+                        "minute": minute,
+                        "type": ev_type,
+                        "side": side,
+                        "player": player_name,
+                        "assist": assist_or_out,
+                    }
+                )
+
+        # 3. Last 5 Team Form + H2H (`?t=h2h`)
+        home_form: List[Dict[str, Any]] = []
+        away_form: List[Dict[str, Any]] = []
+        h2h_rows: List[Dict[str, Any]] = []
+
+        def parse_match_table(tbl: Any) -> List[Dict[str, Any]]:
+            rows_out: List[Dict[str, Any]] = []
+            if tbl is None:
+                return rows_out
+            for tr in tbl.find_all("tr"):
+                spans = tr.find_all("span")
+                score_el = tr.find("b") or tr.find("a")
+                if len(spans) < 2 or score_el is None:
+                    continue
+                raw_date = spans[0].get_text(strip=True)
+                teams_txt = spans[1].get_text(" ", strip=True)
+                score_txt = score_el.get_text(strip=True)
+                sm = re.search(r"(\d+)\s*[-:]\s*(\d+)", score_txt)
+                if not sm or " - " not in teams_txt:
+                    continue
+                t_parts = teams_txt.split(" - ", 1)
+                iso_date = raw_date
+                dm = re.match(r"(\d{2})\.(\d{2})\.(\d{4})", raw_date)
+                if dm:
+                    iso_date = f"{dm.group(3)}-{dm.group(2)}-{dm.group(1)}"
+                rows_out.append(
+                    {
+                        "date": iso_date,
+                        "home_name": t_parts[0].strip(),
+                        "away_name": t_parts[1].strip(),
+                        "home_score": int(sm.group(1)),
+                        "away_score": int(sm.group(2)),
+                    }
+                )
+            return rows_out
+
+        if isinstance(r_h2h, httpx.Response) and r_h2h.status_code == 200:
+            s_h2h = BeautifulSoup(r_h2h.text, "html.parser")
+            for h4 in s_h2h.find_all(["h4", "h5"]):
+                heading = h4.get_text(" ", strip=True)
+                hlow = heading.lower()
+                tbl = h4.find_next_sibling("table")
+                if tbl is None:
+                    continue
+                parsed_rows = parse_match_table(tbl)
+                if "head-to-head" in hlow:
+                    h2h_rows = parsed_rows
+                elif hlow.startswith("last matches:"):
+                    tname = heading.split(":", 1)[1].strip()
+                    if _team_match(tname, home):
+                        home_form = parsed_rows
+                    elif _team_match(tname, away):
+                        away_form = parsed_rows
+
+        result = {
+            "source": "flashscore",
+            "found": bool(stats or events or home_form or away_form or h2h_rows),
+            "match_id": mid,
+            "stats": stats,
+            "events": events,
+            "home_form": home_form,
+            "away_form": away_form,
+            "h2h": h2h_rows,
+        }
+        self._detail_cache[cache_key] = (now, result)
+        return result
+
