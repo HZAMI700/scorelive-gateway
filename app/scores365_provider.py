@@ -1215,3 +1215,71 @@ class Scores365Provider:
         except Exception as exc:
             logger.warning("365Scores H2H lookup failed for %s vs %s: %s", home, away, exc)
             return empty
+
+    async def resolve_logo_url(self, kind: str, name: str) -> Optional[str]:
+        """Resolves a verified 365Scores PNG logo URL for ANY team or league worldwide."""
+        q = (name or "").strip()
+        if len(q) < 2:
+            return None
+        ck = f"logo|{kind}|{_norm_team(q)}"
+        cached = self._match_cache.get(ck)
+        if cached and time.monotonic() - cached[0] < cached[1]:
+            return cached[2].get("url")
+
+        if self._client is None:
+            await self.start()
+        assert self._client is not None
+        try:
+            is_league = kind == "league"
+            queries = [q]
+            norm_q = _norm_team(q)
+            if norm_q and norm_q != q.lower():
+                queries.append(norm_q)
+            items: List[Any] = []
+            for q_try in queries:
+                resp = await self._client.get(
+                    f"{SCORES365_BASE}/web/search/",
+                    params={"appTypeId": 5, "langId": 1, "query": q_try},
+                )
+                if resp.status_code != 200:
+                    continue
+                data = resp.json() or {}
+                items = data.get("competitions" if is_league else "competitors") or []
+                if any(isinstance(it, dict) and it.get("sportId") == 1 for it in items):
+                    break
+            best_id: Optional[int] = None
+            best_sim = 0.0
+            for it in items:
+                if not isinstance(it, dict) or it.get("sportId") != 1:
+                    continue
+                it_name = str(it.get("name") or "")
+                if not is_league and not _is_non_senior(q) and _is_non_senior(it_name):
+                    continue
+                sim = _team_similarity(q, it_name)
+                if sim > best_sim and isinstance(it.get("id"), int):
+                    best_sim = sim
+                    best_id = it["id"]
+            if best_id is None and items:
+                first_soccer = next(
+                    (
+                        it
+                        for it in items
+                        if isinstance(it, dict)
+                        and it.get("sportId") == 1
+                        and isinstance(it.get("id"), int)
+                        and (is_league or _is_non_senior(q) or not _is_non_senior(str(it.get("name") or "")))
+                    ),
+                    None,
+                )
+                if first_soccer is not None:
+                    best_id = first_soccer["id"]
+            if best_id is None:
+                self._store_match_cache(ck, 3600.0, {"url": None})
+                return None
+            folder = "Competitions" if is_league else "Competitors"
+            url = f"https://imagecache.365scores.com/image/upload/f_png,w_96,h_96,c_limit,q_auto:eco/v2/{folder}/{best_id}"
+            self._store_match_cache(ck, 86400.0, {"url": url})
+            return url
+        except Exception as exc:
+            logger.debug("365Scores logo lookup failed for %s (%s): %s", q, kind, exc)
+            return None

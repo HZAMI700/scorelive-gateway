@@ -958,6 +958,41 @@ def create_app(
     async def canonical_review_log() -> JSONResponse:
         return JSONResponse(content={"count": len(REVIEW_LOG), "items": REVIEW_LOG})
 
+    @app.get("/media/logo")
+    async def media_logo_resolver(
+        name: str = Query(..., min_length=2),
+        kind: str = Query(default="team"),
+    ) -> Response:
+        """Resolves & serves a verified PNG logo for ANY club or league missing an ESPN icon."""
+        ck = f"logo_bytes|{kind}|{name.strip().lower()}"
+        if ck in _media_cache:
+            data, ctype = _media_cache[ck]
+            return Response(
+                content=data,
+                media_type=ctype,
+                headers={"Cache-Control": "public, max-age=2592000"},
+            )
+        if state.scores365 is None:
+            raise HTTPException(status_code=503, detail="Logo resolver unavailable")
+        logo_url = await state.scores365.resolve_logo_url(kind=kind, name=name)
+        if not logo_url:
+            raise HTTPException(status_code=404, detail="Logo not found")
+        if state.scores365._client is None:
+            await state.scores365.start()
+        assert state.scores365._client is not None
+        resp = await state.scores365._client.get(logo_url)
+        if resp.status_code != 200 or not resp.content:
+            raise HTTPException(status_code=404, detail="Logo image fetch failed")
+        ctype = resp.headers.get("content-type", "image/png")
+        if len(_media_cache) > 800:
+            _media_cache.pop(next(iter(_media_cache)))
+        _media_cache[ck] = (resp.content, ctype)
+        return Response(
+            content=resp.content,
+            media_type=ctype,
+            headers={"Cache-Control": "public, max-age=2592000"},
+        )
+
     @app.get("/media/image")
     async def media_image_proxy(
         url: str = Query(...),
@@ -1133,27 +1168,28 @@ def create_app(
             if added_any:
                 sources_used.append(src)
 
-        if state.scores365 is not None:
-            try:
-                s365 = await state.scores365.get_h2h(home=home, away=away, date_str=date)
-                if s365.get("found") and s365.get("meetings"):
-                    _add_meetings("365scores", s365["meetings"])
-            except Exception as exc:
-                logger.warning("365Scores H2H fallback failed: %s", exc)
-        if state.flashscore is not None and len(merged) < 5:
-            try:
-                fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
-                if fs.get("found") and fs.get("meetings"):
-                    _add_meetings("flashscore", fs["meetings"])
-            except Exception as exc:
-                logger.warning("Flashscore H2H fallback failed: %s", exc)
-        if state.score24 is not None and len(merged) < 5:
+        # Prioritize Score24.com FIRST as explicitly requested, then merge 365Scores & Flashscore
+        if state.score24 is not None:
             try:
                 s24 = await state.score24.get_h2h(home=home, away=away)
                 if s24.get("found") and s24.get("meetings"):
                     _add_meetings("score24", s24["meetings"])
             except Exception as exc:
                 logger.warning("Score24 H2H fallback failed: %s", exc)
+        if state.scores365 is not None and len(merged) < 6:
+            try:
+                s365 = await state.scores365.get_h2h(home=home, away=away, date_str=date)
+                if s365.get("found") and s365.get("meetings"):
+                    _add_meetings("365scores", s365["meetings"])
+            except Exception as exc:
+                logger.warning("365Scores H2H fallback failed: %s", exc)
+        if state.flashscore is not None and len(merged) < 6:
+            try:
+                fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
+                if fs.get("found") and fs.get("meetings"):
+                    _add_meetings("flashscore", fs["meetings"])
+            except Exception as exc:
+                logger.warning("Flashscore H2H fallback failed: %s", exc)
         merged.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
         return JSONResponse(
             content={
