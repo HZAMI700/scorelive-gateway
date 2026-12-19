@@ -21,6 +21,7 @@ from app.espn_provider import EspnProvider
 from app.filgoal_provider import FilGoalH2HProvider
 from app.flashscore_provider import FlashscoreMobiProvider
 from app.fotmob_provider import FotMobLiveProvider
+from app.kooora_provider import KoooraLiveProvider
 from app.score24_provider import Score24H2HProvider
 from app.scores365_provider import Scores365Provider
 from app.security import verify_sofascore_signature
@@ -52,6 +53,7 @@ class GatewayState:
         self.score24: Optional[Score24H2HProvider] = None
         self.scores365: Optional[Scores365Provider] = None
         self.filgoal: Optional[FilGoalH2HProvider] = None
+        self.kooora: Optional[KoooraLiveProvider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
@@ -108,6 +110,8 @@ class GatewayState:
         await self.scores365.start()
         self.filgoal = FilGoalH2HProvider()
         await self.filgoal.start()
+        self.kooora = KoooraLiveProvider()
+        await self.kooora.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -139,6 +143,8 @@ class GatewayState:
             await self.scores365.close()
         if self.filgoal is not None:
             await self.filgoal.close()
+        if self.kooora is not None:
+            await self.kooora.close()
 
     async def _poll_espn_live_loop(self) -> None:
         """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
@@ -1130,7 +1136,15 @@ def create_app(
                     return JSONResponse(content=s365)
             except Exception as exc:
                 logger.warning("365Scores lineup fallback failed: %s", exc)
-        # 2. Fallback to Flashscore.mobi (with GK slot 1 & fixed surname order)
+        # 2. Kooora.com (real-time CAF Champions League & Arabic confirmed lineups!)
+        if state.kooora is not None:
+            try:
+                kr = await state.kooora.get_lineups(home=home, away=away, date_str=date)
+                if kr.get("found"):
+                    return JSONResponse(content=kr)
+            except Exception as exc:
+                logger.warning("Kooora lineup fallback failed: %s", exc)
+        # 3. Fallback to Flashscore.mobi (with GK slot 1 & fixed surname order)
         if state.flashscore is not None:
             try:
                 fs = await state.flashscore.get_lineups(home=home, away=away, date_str=date)
@@ -1146,11 +1160,43 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
+        kooora_res: Optional[Dict[str, Any]] = None
+        if state.kooora is not None:
+            try:
+                kr = await state.kooora.get_match_extra(home=home, away=away, date_str=date)
+                if kr.get("found") and (kr.get("stats") or kr.get("events") or kr.get("status") in ("live", "ht", "finished")):
+                    kooora_res = kr
+            except Exception as exc:
+                logger.warning("Kooora match-extra failed: %s", exc)
+        if kooora_res is not None and kooora_res.get("stats"):
+            return JSONResponse(
+                content=kooora_res,
+                headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
+            )
         if state.flashscore is not None:
             try:
-                return JSONResponse(content=await state.flashscore.get_match_extra(home=home, away=away, date_str=date))
+                fs = await state.flashscore.get_match_extra(home=home, away=away, date_str=date)
+                if fs.get("found"):
+                    if kooora_res is not None:
+                        if not fs.get("stats") and kooora_res.get("stats"):
+                            fs["stats"] = kooora_res["stats"]
+                        if not fs.get("h2h") and kooora_res.get("h2h"):
+                            fs["h2h"] = kooora_res["h2h"]
+                        fs["live_status"] = kooora_res.get("status")
+                        fs["live_minute"] = kooora_res.get("minute")
+                        fs["live_home_score"] = kooora_res.get("home_score")
+                        fs["live_away_score"] = kooora_res.get("away_score")
+                    return JSONResponse(
+                        content=fs,
+                        headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
+                    )
             except Exception as exc:
                 logger.warning("Flashscore match-extra failed: %s", exc)
+        if kooora_res is not None:
+            return JSONResponse(
+                content=kooora_res,
+                headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
+            )
         return JSONResponse(content={"source": "none", "found": False, "stats": [], "events": [], "home_form": [], "away_form": [], "h2h": []})
 
     @app.get("/fallback/h2h")
@@ -1189,6 +1235,13 @@ def create_app(
                     _add_meetings("365scores", s365["meetings"])
             except Exception as exc:
                 logger.warning("365Scores H2H fallback failed: %s", exc)
+        if state.kooora is not None and len(merged) < 8:
+            try:
+                kr = await state.kooora.get_h2h(home=home, away=away, date_str=date)
+                if kr.get("found") and kr.get("meetings"):
+                    _add_meetings("kooora", kr["meetings"])
+            except Exception as exc:
+                logger.warning("Kooora H2H fallback failed: %s", exc)
         if state.filgoal is not None and len(merged) < 8:
             try:
                 fg = await state.filgoal.get_h2h(home=home, away=away, date_str=date)
