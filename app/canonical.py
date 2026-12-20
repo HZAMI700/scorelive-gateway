@@ -346,3 +346,58 @@ def merge_field(
     if not has_existing or prefer_incoming:
         return incoming, incoming_source, now_iso
     return existing, existing_source, now_iso
+
+
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+_WIKIDATA_EN_CACHE: Dict[str, Optional[str]] = {}
+
+
+def has_arabic_chars(text: str) -> bool:
+    return bool(_ARABIC_RE.search(text or ""))
+
+
+async def resolve_english_name_wikidata(
+    arabic_name: str,
+    client: Any,
+    *,
+    league_id: str = "",
+) -> Optional[str]:
+    """Cached best-effort Arabic -> English club name resolver (never raises)."""
+    clean = (arabic_name or "").strip()
+    if not clean or not has_arabic_chars(clean):
+        return None
+    if clean in _WIKIDATA_EN_CACHE:
+        return _WIKIDATA_EN_CACHE[clean]
+    # Fast local alias lookup first
+    norm = normalize_multilang_name(clean)
+    alias_root = _CANONICAL_TEAM_ALIAS.get(norm)
+    if alias_root and not has_arabic_chars(alias_root):
+        en_val = alias_root.title()
+        _WIKIDATA_EN_CACHE[clean] = en_val
+        return en_val
+    if client is None:
+        return None
+    try:
+        resp = await client.get(
+            "https://www.wikidata.org/w/api.php",
+            params={
+                "action": "wbsearchentities",
+                "search": clean,
+                "language": "ar",
+                "uselang": "en",
+                "format": "json",
+                "limit": 1,
+            },
+            timeout=2.0,
+        )
+        if resp.status_code == 200:
+            hits = (resp.json().get("search") or [])
+            if hits and isinstance(hits[0], dict):
+                label = str(hits[0].get("label") or "").strip()
+                if label and not has_arabic_chars(label):
+                    _WIKIDATA_EN_CACHE[clean] = label
+                    return label
+    except Exception:
+        pass
+    _WIKIDATA_EN_CACHE[clean] = None
+    return None

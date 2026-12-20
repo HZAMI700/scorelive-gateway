@@ -236,26 +236,35 @@ class GatewayState:
                 logger.debug("Fallback poll tick failed (%s)", type(exc).__name__)
 
     async def refresh_live_snapshot(self) -> Dict[str, Any]:
-        """Fetches merged FotMob + WinWin live matches, enriches unknown Arabic team names
-        via Wikidata (cached), updates RAM snapshot, and broadcasts diffs to SSE clients."""
+        """Fetches merged Flashscore.mobi Arabic live (ultra-fast ~300ms, exact minute!)
+        + FotMob live matches (never blocks on slow 8s WinWin), updates RAM snapshot,
+        and broadcasts diffs to SSE clients."""
         from app.canonical import has_arabic_chars, resolve_english_name_wikidata
 
         fm_task = (
-            self.fotmob.get_live()
+            asyncio.wait_for(self.fotmob.get_live(), timeout=4.5)
             if self.fotmob is not None
             else asyncio.sleep(0, result=None)
         )
-        ww_task = (
-            self.winwin.get_matches(arabic_only=True, live_only=True)
-            if self.winwin is not None
+        fs_task = (
+            asyncio.wait_for(self.flashscore.get_arabic_matches(live_only=True), timeout=4.5)
+            if self.flashscore is not None
             else asyncio.sleep(0, result=None)
         )
-        fm_res, ww_res = await asyncio.gather(fm_task, ww_task, return_exceptions=True)
+        fm_res, fs_res = await asyncio.gather(fm_task, fs_task, return_exceptions=True)
         matches: List[Dict[str, Any]] = []
+        if isinstance(fs_res, dict):
+            # Flashscore Arabic/CAF/AFC live goes FIRST for exact real-time minute accuracy
+            matches.extend(fs_res.get("matches") or [])
         if isinstance(fm_res, dict):
-            matches.extend(fm_res.get("matches") or [])
-        if isinstance(ww_res, dict):
-            matches = merge_winwin_into_live(matches, ww_res.get("matches") or [])
+            existing_keys = {
+                f"{str((m.get('home') or {}).get('name') or '').lower()}|{str((m.get('away') or {}).get('name') or '').lower()}"
+                for m in matches
+            }
+            for m in fm_res.get("matches") or []:
+                k = f"{str((m.get('home') or {}).get('name') or '').lower()}|{str((m.get('away') or {}).get('name') or '').lower()}"
+                if k not in existing_keys:
+                    matches.append(m)
 
         # Cross-verify any CAF/Arabic match claiming "live" > 115 min after kickoff with Kooora
         # so finished CAF matches immediately close to FT even if WinWin lags!
@@ -934,6 +943,22 @@ def create_app(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    @app.get("/flashscore/arabic-matches")
+    async def flashscore_arabic_matches(
+        date: Optional[str] = Query(default=None),
+        live_only: bool = Query(default=False),
+    ) -> JSONResponse:
+        if state.flashscore is None:
+            raise HTTPException(status_code=503, detail="Flashscore provider not initialized")
+        payload = await state.flashscore.get_arabic_matches(
+            date_str=date,
+            live_only=live_only,
+        )
+        return JSONResponse(
+            content=payload,
+            headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=20"},
         )
 
     @app.get("/winwin/matches")

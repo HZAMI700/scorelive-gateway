@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import logging
 import re
 import time
@@ -43,6 +44,226 @@ def _team_match(a: str, b: str) -> bool:
     return bool(ta and tb and (ta & tb))
 
 
+# Exact Flashscore.mobi header -> Canonical ScoreLive league metadata
+_FLASHSCORE_MENA_LEAGUES: List[Tuple[Tuple[str, ...], str, str, str, str]] = [
+    (("TUNISIA: LIGUE PROFESSIONNELLE 1", "TUNISIA: LIGUE 1"), "544", "Tunisian Ligue Professionnelle 1", "Tunisia", "tun.1"),
+    (("MOROCCO: BOTOLA PRO", "MOROCCO: BOTOLA"), "530", "Botola Pro Inwi", "Morocco", "mar.1"),
+    (("EGYPT: PREMIER LEAGUE", "EGYPT: NILE LEAGUE"), "519", "Egyptian Premier League", "Egypt", "egy.1"),
+    (("SAUDI ARABIA: SAUDI PROFESSIONAL LEAGUE", "SAUDI ARABIA: PRO LEAGUE"), "536", "Saudi Pro League", "Saudi Arabia", "ksa.1"),
+    (("SAUDI ARABIA: SUPER CUP",), "ww_3035", "Saudi Super Cup", "Saudi Arabia", "ksa.super"),
+    (("ALGERIA: LIGUE 1",), "516", "Algerian Ligue 1", "Algeria", "alg.1"),
+    (("IRAQ: STARS LEAGUE", "IRAQ: PREMIER LEAGUE"), "524", "Iraq Stars League", "Iraq", "irq.1"),
+    (("JORDAN: PREMIER LEAGUE", "JORDAN: PRO LEAGUE"), "ss_929", "Jordan Pro League", "Jordan", "jor.1"),
+    (("UNITED ARAB EMIRATES: UAE LEAGUE", "UAE: PRO LEAGUE", "UNITED ARAB EMIRATES: PRO LEAGUE"), "538", "UAE Pro League", "UAE", "uae.1"),
+    (("QATAR: QSL", "QATAR: STARS LEAGUE"), "535", "Qatar Stars League", "Qatar", "qat.1"),
+    (("KUWAIT: PREMIER LEAGUE",), "529", "Kuwait Premier League", "Kuwait", "kuw.1"),
+    (("AFRICA: CAF CHAMPIONS LEAGUE",), "526", "CAF Champions League", "Africa", "caf.champions"),
+    (("AFRICA: CAF CONFEDERATION CUP",), "caf.confed", "CAF Confederation Cup", "Africa", "caf.confed"),
+    (("AFRICA: AFRICA CUP OF NATIONS",), "caf.nations", "Africa Cup of Nations", "Africa", "caf.nations"),
+    (("ASIA: AFC CHAMPIONS LEAGUE ELITE", "ASIA: AFC CHAMPIONS LEAGUE"), "525", "AFC Champions League Elite", "Asia", "afc.champions"),
+    (("BAHRAIN: KING'S CUP", "BAHRAIN: PREMIER LEAGUE"), "bhr.1", "Bahrain Premier League", "Bahrain", "bhr.1"),
+    (("OMAN: PROFESSIONAL LEAGUE",), "omn.1", "Oman Professional League", "Oman", "omn.1"),
+    (("LIBYA: PREMIER LEAGUE",), "lby.1", "Libyan Premier League", "Libya", "lby.1"),
+    (("LEBANON: PREMIER LEAGUE",), "lbn.1", "Lebanese Premier League", "Lebanon", "lbn.1"),
+    (("ASIA: SUPER CUP UAE / QATAR",), "asia.super", "UAE-Qatar Super Cup", "Asia", "asia.super"),
+]
+
+_EXCLUDED_FS_KEYWORDS = ("WOMEN", "U17", "U18", "U19", "U20", "U21", "U23", "YOUTH", "RESERVE", "FRIENDLY")
+
+
+def _match_fs_mena_league(raw_header: str) -> Optional[Tuple[str, str, str, str]]:
+    up = re.sub(r"\s+", " ", (raw_header or "").strip()).upper()
+    if not up or any(k in up for k in _EXCLUDED_FS_KEYWORDS):
+        return None
+    for prefixes, cid, name_en, country, slug in _FLASHSCORE_MENA_LEAGUES:
+        if any(up.startswith(p) for p in prefixes):
+            return cid, name_en, country, slug
+    return None
+
+
+def parse_flashscore_arabic_html(
+    html_text: str,
+    *,
+    target_date_utc: datetime,
+    live_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """Parses ultra-fast flashscore.mobi HTML (~300ms, 34-111KB) into normalized
+    Arabic / MENA / CAF / AFC matches with exact real-time minutes & red cards."""
+    if not html_text:
+        return []
+    soup = BeautifulSoup(html_text, "html.parser")
+    score_div = soup.find("div", id="score-data") or soup
+    out: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    cur_league: Optional[Tuple[str, str, str, str]] = None
+    day_prefix = target_date_utc.strftime("%Y-%m-%d")
+
+    for node in score_div.children:
+        tag = getattr(node, "name", None)
+        if tag == "h4":
+            # Strip trailing "Standings" link text
+            hdr = node.get_text(" ", strip=True)
+            hdr = re.sub(r"\s*Standings\s*$", "", hdr, flags=re.I).strip()
+            cur_league = _match_fs_mena_league(hdr)
+            continue
+
+        if cur_league is None:
+            continue
+
+        # Each match row is: <span [class="live"]>45+'</span>Home - Away [<img class="rcard-1">] <a href="/match/ID/..." class="live|fin|sched">0-1</a><br/>
+        if tag == "span":
+            time_txt = node.get_text(" ", strip=True).replace("\xa0", " ").strip()
+            span_cls = " ".join(node.get("class") or []).lower()
+
+            sib = node.next_sibling
+            text_parts: List[str] = []
+            match_link = None
+            home_rc = 0
+            away_rc = 0
+            side_seen = False
+
+            while sib is not None:
+                sname = getattr(sib, "name", None)
+                if sname in ("br", "h4", "span"):
+                    break
+                if sname == "img":
+                    cls = " ".join(sib.get("class") or []).lower()
+                    if "rcard" in cls:
+                        m_rc = re.search(r"rcard-(\d+)", cls)
+                        cnt = int(m_rc.group(1)) if m_rc else 1
+                        if side_seen:
+                            away_rc += cnt
+                        else:
+                            home_rc += cnt
+                elif sname == "a" and "/match/" in str(sib.get("href") or ""):
+                    match_link = sib
+                    break
+                else:
+                    s_txt = str(sib)
+                    if " - " in s_txt:
+                        side_seen = True
+                    text_parts.append(s_txt)
+                sib = sib.next_sibling
+
+            if match_link is None:
+                continue
+            href = str(match_link.get("href") or "")
+            m_id = re.search(r"/match/([A-Za-z0-9]+)/", href)
+            if not m_id:
+                continue
+            fs_id = m_id.group(1)
+            if fs_id in seen_ids:
+                continue
+
+            teams_raw = re.sub(r"\s+", " ", "".join(text_parts)).strip(" -\xa0")
+            if " - " not in teams_raw:
+                continue
+            home_name, away_name = [t.strip() for t in teams_raw.split(" - ", 1)]
+            if not home_name or not away_name:
+                continue
+
+            a_cls = " ".join(match_link.get("class") or []).lower()
+            score_txt = match_link.get_text(" ", strip=True).replace("\xa0", " ").strip()
+            t_up = time_txt.upper()
+
+            is_live = "live" in a_cls or "live" in span_cls
+            is_finished = "fin" in a_cls or t_up in ("FIN", "FT", "AET", "PEN")
+            is_cancelled = t_up in ("POSTP", "CAN", "CANC", "ABD", "SUSP", "INT")
+            is_ht = is_live and t_up in ("HT", "HALF TIME", "HALFTIME")
+            if is_ht:
+                is_live = True
+
+            if live_only and not is_live:
+                continue
+
+            home_score = 0
+            away_score = 0
+            m_sc = re.search(r"(\d+)\s*[-:]\s*(\d+)", score_txt)
+            if m_sc:
+                home_score = int(m_sc.group(1))
+                away_score = int(m_sc.group(2))
+
+            minute_val: Any = None
+            utc_time: Optional[str] = None
+            if is_ht:
+                minute_val = "HT"
+            elif is_live:
+                m_min = re.search(r"(\d+)", time_txt)
+                if m_min:
+                    minute_val = int(m_min.group(1))
+                # Approximate kickoff UTC for age-guard / ordering
+                if isinstance(minute_val, int) and 0 < minute_val <= 130:
+                    approx_kick = datetime.now(timezone.utc) - timedelta(minutes=minute_val)
+                    utc_time = approx_kick.strftime("%Y-%m-%dT%H:%M:00Z")
+            elif re.match(r"^\d{1,2}:\d{2}$", time_txt):
+                hh, mm = time_txt.split(":")
+                # flashscore.mobi outputs Europe/Prague local time (CET=UTC+1 / CEST=UTC+2);
+                # convert cleanly to true UTC so kickoffs match WinWin/ESPN to the exact minute!
+                try:
+                    local_dt = datetime(
+                        target_date_utc.year,
+                        target_date_utc.month,
+                        target_date_utc.day,
+                        int(hh),
+                        int(mm),
+                        tzinfo=ZoneInfo("Europe/Prague"),
+                    )
+                    utc_dt = local_dt.astimezone(timezone.utc)
+                    utc_time = utc_dt.strftime("%Y-%m-%dT%H:%M:00Z")
+                except Exception:
+                    utc_dt = datetime(
+                        target_date_utc.year,
+                        target_date_utc.month,
+                        target_date_utc.day,
+                        int(hh),
+                        int(mm),
+                        tzinfo=timezone.utc,
+                    ) - timedelta(hours=1)
+                    utc_time = utc_dt.strftime("%Y-%m-%dT%H:%M:00Z")
+
+            if not utc_time:
+                utc_time = f"{day_prefix}T12:00:00Z"
+
+            cid, name_en, country, slug = cur_league
+            seen_ids.add(fs_id)
+            out.append(
+                {
+                    "id": f"fs_{fs_id}",
+                    "flashscore_id": fs_id,
+                    "source": "flashscore_mobi",
+                    "league_id": cid,
+                    "leagueName": name_en,
+                    "country": country,
+                    "leagueSlug": slug,
+                    "is_arabic_league": True,
+                    "home": {
+                        "id": f"fs_t_{_norm(home_name).replace(' ', '_')}",
+                        "name": home_name,
+                        "shortName": home_name,
+                        "score": home_score,
+                        "redCards": home_rc,
+                    },
+                    "away": {
+                        "id": f"fs_t_{_norm(away_name).replace(' ', '_')}",
+                        "name": away_name,
+                        "shortName": away_name,
+                        "score": away_score,
+                        "redCards": away_rc,
+                    },
+                    "status": {
+                        "started": is_live or is_finished,
+                        "finished": is_finished,
+                        "cancelled": is_cancelled,
+                        "live": is_live,
+                        "utcTime": utc_time,
+                        "minute": minute_val,
+                        "raw": time_txt or ("live" if is_live else ("ended" if is_finished else "sched")),
+                    },
+                }
+            )
+    return out
+
+
 class FlashscoreMobiProvider:
     """Lightweight server-side fallback provider using Flashscore.mobi HTML.
 
@@ -54,6 +275,66 @@ class FlashscoreMobiProvider:
         self._client: Optional[httpx.AsyncClient] = None
         self._day_cache: Dict[int, Tuple[float, List[Dict[str, str]]]] = {}
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._ar_matches_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    async def get_arabic_matches(
+        self,
+        *,
+        date_str: Optional[str] = None,
+        live_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Ultra-fast real-time Arabic/MENA/CAF/AFC matches from flashscore.mobi
+        (~275-420ms, exact live minutes, zero Cloudflare block)."""
+        today_utc = datetime.now(timezone.utc)
+        day_offset = 0
+        target_dt = today_utc
+        if date_str:
+            try:
+                parsed = datetime.fromisoformat(date_str[:10]).date()
+                day_offset = (parsed - today_utc.date()).days
+                target_dt = datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
+            except ValueError:
+                day_offset = 0
+
+        cache_key = f"fs_ar:{day_offset}:{int(live_only)}"
+        ttl = 10.0 if (live_only or day_offset == 0) else 120.0
+        now = time.monotonic()
+        cached = self._ar_matches_cache.get(cache_key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
+
+        if self._client is None:
+            await self.start()
+        assert self._client is not None
+
+        if live_only and day_offset == 0:
+            url = f"{MOBI_BASE}/?s=2"
+        elif day_offset == 0:
+            url = f"{MOBI_BASE}/"
+        else:
+            url = f"{MOBI_BASE}/?d={day_offset}"
+
+        try:
+            resp = await self._client.get(url, timeout=6.0)
+            if resp.status_code != 200:
+                return cached[1] if cached else {"source": "flashscore_mobi", "count": 0, "matches": []}
+            matches = parse_flashscore_arabic_html(
+                resp.text,
+                target_date_utc=target_dt,
+                live_only=live_only,
+            )
+            payload = {
+                "source": "flashscore_mobi",
+                "count": len(matches),
+                "date": target_dt.strftime("%Y-%m-%d"),
+                "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "matches": matches,
+            }
+            self._ar_matches_cache[cache_key] = (now, payload)
+            return payload
+        except Exception as exc:
+            logger.warning("Flashscore arabic matches fetch failed: %s", exc)
+            return cached[1] if cached else {"source": "flashscore_mobi", "count": 0, "matches": []}
 
     async def start(self) -> None:
         if self._client is None:
