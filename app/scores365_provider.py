@@ -233,10 +233,12 @@ def compute_momentum_and_xg(
         return {
             "has_momentum": False,
             "has_xg_flow": False,
+            "has_shot_map": False,
             "max_minute": 0,
             "event_count": 0,
             "momentum": [],
             "xg_flow": [],
+            "shots": [],
             "home_xg": None,
             "away_xg": None,
             "markers": [],
@@ -274,7 +276,15 @@ def compute_momentum_and_xg(
         else:
             raw_away[key] = raw_away.get(key, 0.0) + weight
 
-    # 1. Parse `chartEvents` (shot-by-shot xG + xGOT + outcome + minute)
+    # Build member lookup BEFORE chartEvents so every shot maps to a verified real player name
+    members_by_id: Dict[int, Dict[str, Any]] = {}
+    for m in game.get("members") or []:
+        if isinstance(m, dict) and isinstance(m.get("id"), int):
+            members_by_id[m["id"]] = m
+
+    shots: List[Dict[str, Any]] = []
+
+    # 1. Parse `chartEvents` (shot-by-shot xG + xGOT + outcome + minute + real x/y coordinates)
     chart_events = (game.get("chartEvents") or {}).get("events") or []
     for ce in chart_events:
         if not isinstance(ce, dict):
@@ -293,9 +303,39 @@ def compute_momentum_and_xg(
 
         xg = max(0.0, min(_safe_float(ce.get("xg"), 0.0), 1.0))
         xgot = max(0.0, min(_safe_float(ce.get("xgot"), 0.0), 1.0))
-        outcome_name = str((ce.get("outcome") or {}).get("name") or "").lower()
+        raw_outcome = str((ce.get("outcome") or {}).get("name") or "").strip()
+        outcome_name = raw_outcome.lower()
         is_goal = outcome_name == "goal"
         sub_type = ce.get("subType")
+
+        # Extract real shot-map pitch coordinates when provided by 365Scores (zero fabricated coords!)
+        raw_line = ce.get("line")
+        raw_side_coord = ce.get("side")
+        if isinstance(raw_line, (int, float)) and isinstance(raw_side_coord, (int, float)):
+            lx = float(raw_line)
+            sy = float(raw_side_coord)
+            if 0.0 <= lx <= 100.0 and 0.0 <= sy <= 100.0:
+                pid = ce.get("playerId")
+                p_info = members_by_id.get(pid, {}) if isinstance(pid, int) else {}
+                p_name = str(p_info.get("name") or p_info.get("shortName") or "").strip()
+                shots.append(
+                    {
+                        "x": round(lx, 1),
+                        "y": round(sy, 1),
+                        "xg": round(xg, 3),
+                        "xgot": round(xgot, 3),
+                        "outcome": raw_outcome or ("Goal" if is_goal else "Shot"),
+                        "is_goal": is_goal,
+                        "body_part": str(ce.get("bodyPart") or "").strip(),
+                        "goal_desc": str(ce.get("goalDescription") or "").strip(),
+                        "minute": minute,
+                        "half": half,
+                        "display_minute": str(ce.get("time") or f"{minute}'").strip(),
+                        "side": side,
+                        "player": p_name,
+                        "is_penalty": sub_type == 9,
+                    }
+                )
 
         # Step 1 formula weights:
         if is_goal:
@@ -320,10 +360,6 @@ def compute_momentum_and_xg(
             xg_shots.append((minute, half, side, xg, is_goal))
 
     # 2. Parse `events` (official Goals, Red Cards, Penalties — authoritative markers!)
-    members_by_id: Dict[int, Dict[str, Any]] = {}
-    for m in game.get("members") or []:
-        if isinstance(m, dict) and isinstance(m.get("id"), int):
-            members_by_id[m["id"]] = m
 
     for ev in game.get("events") or []:
         if not isinstance(ev, dict):
@@ -687,14 +723,17 @@ def compute_momentum_and_xg(
                 "side": best["side"],
             }
 
+    shots.sort(key=lambda s: (s["half"], s["minute"]))
     markers.sort(key=lambda x: x["minute"])
     return {
         "has_momentum": has_momentum,
         "has_xg_flow": has_xg_flow,
+        "has_shot_map": bool(shots),
         "max_minute": max_minute,
         "event_count": real_event_count,
         "momentum": momentum,
         "xg_flow": xg_flow,
+        "shots": shots,
         "home_xg": home_xg_total,
         "away_xg": away_xg_total,
         "markers": markers,
@@ -1032,11 +1071,13 @@ class Scores365Provider:
             "found": False,
             "has_momentum": False,
             "has_xg_flow": False,
+            "has_shot_map": False,
             "swapped": False,
             "max_minute": 0,
             "event_count": 0,
             "momentum": [],
             "xg_flow": [],
+            "shots": [],
             "home_xg": None,
             "away_xg": None,
             "markers": [],
@@ -1303,3 +1344,87 @@ class Scores365Provider:
         except Exception as exc:
             logger.debug("365Scores logo lookup failed for %s (%s): %s", q, kind, exc)
             return None
+
+    async def get_match_stats(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Fetches real deep match statistics from 365Scores (`/web/game/stats/`)."""
+        ck = f"st365|{_norm_team(home)}|{_norm_team(away)}|{date_str or 'today'}"
+        now = time.monotonic()
+        cached = self._match_cache.get(ck)
+        if cached and (now - cached[0]) < cached[1]:
+            items = cached[2].get("stats")
+            return list(items) if isinstance(items, list) else []
+
+        target_dt = datetime.now(timezone.utc)
+        if date_str:
+            for fmt in ("%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"):
+                try:
+                    target_dt = datetime.strptime(date_str[:10], fmt).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+
+        try:
+            games, comps = await self._fetch_window_games(
+                target_dt - timedelta(days=1),
+                target_dt + timedelta(days=1),
+            )
+            matched = self._match_candidate(games, comps, home=home, away=away)
+            if matched is None:
+                self._store_match_cache(ck, 180.0, {"stats": []})
+                return []
+            gid, is_swapped = matched
+            gm = next((g for g in games if isinstance(g, dict) and g.get("id") == gid), {})
+            hc_id = (gm.get("homeCompetitor") or {}).get("id")
+            ac_id = (gm.get("awayCompetitor") or {}).get("id")
+            if hc_id is None or ac_id is None:
+                return []
+            if self._client is None:
+                await self.start()
+            assert self._client is not None
+            resp = await self._client.get(
+                f"{SCORES365_BASE}/web/game/stats/?appTypeId=5&langId=1&games={gid}",
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json() or {}
+            raw_stats = data.get("statistics") or []
+            grouped: Dict[str, Dict[str, Any]] = {}
+            for st in raw_stats:
+                if not isinstance(st, dict):
+                    continue
+                name = str(st.get("name") or "").strip()
+                val = str(st.get("value") or "").strip()
+                cid = st.get("competitorId")
+                if not name or not val or cid not in (hc_id, ac_id):
+                    continue
+                entry = grouped.setdefault(
+                    name,
+                    {
+                        "label": name,
+                        "home": "",
+                        "away": "",
+                        "order": int(st.get("order") or 999),
+                        "is_top": bool(st.get("isTop") or st.get("isPrimary")),
+                    },
+                )
+                is_home_side = (cid == ac_id) if is_swapped else (cid == hc_id)
+                if is_home_side:
+                    entry["home"] = val
+                else:
+                    entry["away"] = val
+            items_out = [
+                {"label": v["label"], "home": v["home"], "away": v["away"]}
+                for v in sorted(grouped.values(), key=lambda x: (0 if x["is_top"] else 1, x["order"]))
+                if v["home"] and v["away"]
+            ]
+            self._store_match_cache(ck, 60.0 if items_out else 180.0, {"stats": items_out})
+            return items_out
+        except Exception as exc:
+            logger.debug("365Scores get_match_stats failed for %s vs %s: %s", home, away, exc)
+            return []

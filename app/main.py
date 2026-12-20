@@ -823,7 +823,10 @@ def create_app(
             if results["catalog"] or results["events"] or not state.uses_scraper:
                 payload = {"data": results}
                 state._search_cache[cache_key] = (time.monotonic(), payload)
-                return JSONResponse(content=payload)
+                return JSONResponse(
+                    content=payload,
+                    headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=45"},
+                )
 
         if state.client is None:
             return JSONResponse(content={"data": {"catalog": [], "events": [], "remote": []}})
@@ -1258,44 +1261,128 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
-        kooora_res: Optional[Dict[str, Any]] = None
-        if state.kooora is not None:
+        def _canon_stat_label(raw: str) -> str:
+            low = raw.strip().lower()
+            if "expected goals" in low and "on target" not in low:
+                return "xg"
+            if "xg on target" in low or "xgot" in low:
+                return "xgot"
+            if "possession" in low:
+                return "possession"
+            if "total shots" in low or low == "shots":
+                return "shots"
+            if "shots on target" in low:
+                return "sot"
+            if "shots off target" in low:
+                return "soff"
+            if "blocked shots" in low:
+                return "blocked"
+            if "big chances" in low:
+                return "big_chances"
+            if "corner" in low:
+                return "corners"
+            if "yellow card" in low:
+                return "yellow"
+            if "red card" in low:
+                return "red"
+            if "offside" in low:
+                return "offsides"
+            if "foul" in low:
+                return "fouls"
+            return low
+
+        def _merge_stats(primary: List[Dict[str, Any]], secondary: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            out = list(primary)
+            seen = {_canon_stat_label(str(s.get("label") or "")) for s in out}
+            for s in secondary:
+                k = _canon_stat_label(str(s.get("label") or ""))
+                if k and k not in seen:
+                    seen.add(k)
+                    out.append(s)
+            return out
+
+        async def _call_kooora() -> Optional[Dict[str, Any]]:
+            if state.kooora is None:
+                return None
             try:
-                kr = await state.kooora.get_match_extra(home=home, away=away, date_str=date)
+                kr = await asyncio.wait_for(state.kooora.get_match_extra(home=home, away=away, date_str=date), timeout=4.5)
                 if kr.get("found") and (kr.get("stats") or kr.get("events") or kr.get("status") in ("live", "ht", "finished")):
-                    kooora_res = kr
+                    return kr
             except Exception as exc:
                 logger.warning("Kooora match-extra failed: %s", exc)
-        if kooora_res is not None and kooora_res.get("stats"):
-            return JSONResponse(
-                content=kooora_res,
-                headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
-            )
-        if state.flashscore is not None:
+            return None
+
+        async def _call_flashscore() -> Optional[Dict[str, Any]]:
+            if state.flashscore is None:
+                return None
             try:
-                fs = await state.flashscore.get_match_extra(home=home, away=away, date_str=date)
+                fs = await asyncio.wait_for(state.flashscore.get_match_extra(home=home, away=away, date_str=date), timeout=5.0)
                 if fs.get("found"):
-                    if kooora_res is not None:
-                        if not fs.get("stats") and kooora_res.get("stats"):
-                            fs["stats"] = kooora_res["stats"]
-                        if not fs.get("h2h") and kooora_res.get("h2h"):
-                            fs["h2h"] = kooora_res["h2h"]
-                        fs["live_status"] = kooora_res.get("status")
-                        fs["live_minute"] = kooora_res.get("minute")
-                        fs["live_home_score"] = kooora_res.get("home_score")
-                        fs["live_away_score"] = kooora_res.get("away_score")
-                    return JSONResponse(
-                        content=fs,
-                        headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
-                    )
+                    return fs
             except Exception as exc:
                 logger.warning("Flashscore match-extra failed: %s", exc)
+            return None
+
+        async def _call_s365_stats() -> List[Dict[str, str]]:
+            if state.scores365 is None or not hasattr(state.scores365, "get_match_stats"):
+                return []
+            try:
+                return await asyncio.wait_for(state.scores365.get_match_stats(home=home, away=away, date_str=date), timeout=4.0)
+            except Exception as exc:
+                logger.warning("365Scores stats failed: %s", exc)
+                return []
+
+        # Run Flashscore (34+ Opta stats even on CAF!), Kooora (live Arabic status/events), and 365Scores stats in PARALLEL
+        kooora_res, fs_res, s365_stats = await asyncio.gather(
+            _call_kooora(),
+            _call_flashscore(),
+            _call_s365_stats(),
+        )
+
+        if fs_res is not None:
+            merged_stats = list(fs_res.get("stats") or [])
+            if s365_stats:
+                merged_stats = _merge_stats(merged_stats, s365_stats)
+            if kooora_res is not None and kooora_res.get("stats"):
+                merged_stats = _merge_stats(merged_stats, kooora_res["stats"])
+            fs_res["stats"] = merged_stats
+            if kooora_res is not None:
+                if not fs_res.get("h2h") and kooora_res.get("h2h"):
+                    fs_res["h2h"] = kooora_res["h2h"]
+                fs_res["live_status"] = kooora_res.get("status")
+                fs_res["live_minute"] = kooora_res.get("minute")
+                fs_res["live_home_score"] = kooora_res.get("home_score")
+                fs_res["live_away_score"] = kooora_res.get("away_score")
+            return JSONResponse(
+                content=fs_res,
+                headers={"Cache-Control": "public, max-age=10, stale-while-revalidate=30"},
+            )
+
         if kooora_res is not None:
+            if s365_stats:
+                kooora_res["stats"] = _merge_stats(list(kooora_res.get("stats") or []), s365_stats)
             return JSONResponse(
                 content=kooora_res,
-                headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=15"},
+                headers={"Cache-Control": "public, max-age=10, stale-while-revalidate=30"},
             )
-        return JSONResponse(content={"source": "none", "found": False, "stats": [], "events": [], "home_form": [], "away_form": [], "h2h": []})
+
+        if s365_stats:
+            return JSONResponse(
+                content={
+                    "source": "365scores",
+                    "found": True,
+                    "stats": s365_stats,
+                    "events": [],
+                    "home_form": [],
+                    "away_form": [],
+                    "h2h": [],
+                },
+                headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=45"},
+            )
+        return JSONResponse(
+            content={"source": "none", "found": False, "stats": [], "events": [], "home_form": [], "away_form": [], "h2h": []},
+            headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=30"},
+        )
 
     @app.get("/fallback/h2h")
     async def fallback_h2h(
@@ -1432,7 +1519,10 @@ def create_app(
                     home_score=home_score,
                     away_score=away_score,
                 )
-                return JSONResponse(content=payload)
+                return JSONResponse(
+                    content=payload,
+                    headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=45"},
+                )
             except Exception as exc:
                 logger.warning("365Scores momentum endpoint failed: %s", exc)
         return JSONResponse(
