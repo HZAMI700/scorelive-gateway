@@ -740,6 +740,7 @@ def _extract_side_lineup(
 
     starters_raw: List[Tuple[int, float, Dict[str, Any]]] = []
     subs: List[Dict[str, Any]] = []
+    absences: List[Dict[str, Any]] = []
     for m in raw_members:
         if not isinstance(m, dict):
             continue
@@ -775,6 +776,24 @@ def _extract_side_lineup(
             starters_raw.append((y_line, y_side, player_dict))
         elif status in (2, 3):
             subs.append(player_dict)
+        elif status == 4 or m.get("injury") or meta.get("injury"):
+            inj = m.get("injury") or meta.get("injury") or {}
+            reason = str(
+                (inj.get("reason") if isinstance(inj, dict) else "")
+                or m.get("absenceReason")
+                or meta.get("statusText")
+                or "Out"
+            ).strip()
+            low_r = reason.lower()
+            kind = "suspension" if ("suspend" in low_r or "card" in low_r or "ban" in low_r) else "injury"
+            absences.append(
+                {
+                    "id": str(pid or name),
+                    "name": name,
+                    "reason": reason,
+                    "type": kind,
+                }
+            )
 
     if len(starters_raw) < 7:
         return None
@@ -787,6 +806,7 @@ def _extract_side_lineup(
         "formation": formation,
         "starters": starters,
         "subs": subs,
+        "absences": absences,
     }
 
 
