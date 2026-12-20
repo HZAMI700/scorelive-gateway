@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 import re
 import time
@@ -130,8 +131,27 @@ _LIVE_STATUSES = {
     "pen",
     "paused",
 }
-_FINISHED_STATUSES = {"ended", "finished", "ft", "aet", "pen_ended", "completed"}
+_FINISHED_STATUSES = {
+    "ended",
+    "finished",
+    "ft",
+    "aet",
+    "pen_ended",
+    "completed",
+    "fulltime",
+    "full_time",
+    "result",
+    "final",
+    "post",
+    "after_et",
+    "after_pen",
+    "ended_after_penalties",
+    "ended_after_extra_time",
+    "closed",
+}
 _CANCELLED_STATUSES = {"cancelled", "canceled", "postponed", "suspended", "abandoned"}
+
+_KNOCKOUT_HINTS = ("كأس", "cup", "سوبر", "super", "نهائي", "final", "إقصاء", "knockout")
 
 
 def _strip_ww_prefix(entity_id: str) -> str:
@@ -203,11 +223,28 @@ def _parse_articles(raw_articles: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def _parse_status(m: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_utc_datetime(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    elif "T" in s and "+" not in s[10:] and "-" not in s[10:]:
+        s = s + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_status(m: Dict[str, Any], *, league_name: str = "") -> Dict[str, Any]:
     raw = str(m.get("status") or "").strip().lower()
     period = str(m.get("period") or "").strip().lower()
 
-    is_finished = raw in _FINISHED_STATUSES
+    is_finished = raw in _FINISHED_STATUSES or period in ("ft", "aet", "ended", "finished", "full_time")
     is_cancelled = raw in _CANCELLED_STATUSES
     is_live = (
         raw in _LIVE_STATUSES or period in ("1h", "2h", "ht", "et", "pen")
@@ -232,6 +269,23 @@ def _parse_status(m: Dict[str, Any]) -> Dict[str, Any]:
         utc_time = date_str
     elif kickoff:
         utc_time = kickoff
+
+    # Hard stale-live age-guard: CAF & Arabic matches on WinWin sometimes stay stuck
+    # in status="live" for 3+ hours after full time. Never keep a match live past 165m
+    # (or 215m for knockout/cup ties that could go to extra time & penalties).
+    if is_live and utc_time:
+        kickoff_dt = _parse_utc_datetime(utc_time)
+        if kickoff_dt is not None:
+            elapsed_min = (datetime.now(timezone.utc) - kickoff_dt).total_seconds() / 60.0
+            low_lg = (league_name or "").lower()
+            is_ko = any(h in low_lg for h in _KNOCKOUT_HINTS) or period in ("et", "pen")
+            max_live_min = 215.0 if is_ko else 165.0
+            if elapsed_min > max_live_min:
+                is_live = False
+                is_finished = True
+                started = True
+                minute = None
+                raw = "ended_age_guard"
 
     return {
         "started": started,
@@ -263,7 +317,7 @@ def _normalize_match_obj(
     t2 = m.get("team2") or {}
     t1_id = str(t1.get("id") or "")
     t2_id = str(t2.get("id") or "")
-    st = _parse_status(m)
+    st = _parse_status(m, league_name=eff_lname)
 
     return {
         "id": f"ww_{mid}",
@@ -477,7 +531,7 @@ def parse_winwin_payload(
                 m_date = str(m.get("date") or "").strip()
                 if m_date and not m_date.startswith(date_filter):
                     continue
-            st = _parse_status(m)
+            st = _parse_status(m, league_name=eff_lname)
             if live_only and not st["live"]:
                 continue
 

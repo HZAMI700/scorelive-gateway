@@ -257,6 +257,60 @@ class GatewayState:
         if isinstance(ww_res, dict):
             matches = merge_winwin_into_live(matches, ww_res.get("matches") or [])
 
+        # Cross-verify any CAF/Arabic match claiming "live" > 115 min after kickoff with Kooora
+        # so finished CAF matches immediately close to FT even if WinWin lags!
+        if self.kooora is not None:
+            now_utc = datetime.now(timezone.utc)
+            for m in matches:
+                st = m.get("status")
+                if not isinstance(st, dict) or not st.get("live"):
+                    continue
+                if not str(m.get("id") or "").startswith("ww_"):
+                    continue
+                utc_s = str(st.get("utcTime") or "").strip()
+                if not utc_s:
+                    continue
+                try:
+                    kdt = datetime.fromisoformat(utc_s.replace("Z", "+00:00"))
+                    if kdt.tzinfo is None:
+                        kdt = kdt.replace(tzinfo=timezone.utc)
+                    elapsed_min = (now_utc - kdt).total_seconds() / 60.0
+                except ValueError:
+                    elapsed_min = 0.0
+                if elapsed_min >= 115.0:
+                    h_name = str((m.get("home") or {}).get("name") or "")
+                    a_name = str((m.get("away") or {}).get("name") or "")
+                    if h_name and a_name:
+                        try:
+                            kr = await asyncio.wait_for(
+                                self.kooora.get_match_extra(
+                                    home=h_name,
+                                    away=a_name,
+                                    date_str=utc_s[:10],
+                                ),
+                                timeout=3.5,
+                            )
+                            if kr.get("found"):
+                                kst = kr.get("status")
+                                if kst == "finished":
+                                    st["live"] = False
+                                    st["finished"] = True
+                                    st["started"] = True
+                                    st["minute"] = None
+                                    if kr.get("home_score") is not None:
+                                        m["home"]["score"] = kr["home_score"]
+                                    if kr.get("away_score") is not None:
+                                        m["away"]["score"] = kr["away_score"]
+                                elif kst in ("live", "ht"):
+                                    if kr.get("minute") is not None:
+                                        st["minute"] = "HT" if kst == "ht" else kr["minute"]
+                                    if kr.get("home_score") is not None:
+                                        m["home"]["score"] = kr["home_score"]
+                                    if kr.get("away_score") is not None:
+                                        m["away"]["score"] = kr["away_score"]
+                        except Exception:
+                            pass
+
         # Enrich any remaining Arabic team names in live matches via cached Wikidata lookup
         if self.espn_client is not None:
             for m in matches:
@@ -827,11 +881,22 @@ def create_app(
             raise HTTPException(status_code=503, detail="Live providers not initialized")
         # Zero-wait RAM fast path when background 15s snapshot is fresh (<45s)
         if state._cached_live_payload is not None and (time.monotonic() - state._cached_live_ts) < 45.0:
-            return JSONResponse(content=state._cached_live_payload)
+            return JSONResponse(
+                content=state._cached_live_payload,
+                headers={"Cache-Control": "public, max-age=12, stale-while-revalidate=60"},
+            )
         try:
             payload = await state.refresh_live_snapshot()
-            return JSONResponse(content=payload)
+            return JSONResponse(
+                content=payload,
+                headers={"Cache-Control": "public, max-age=12, stale-while-revalidate=60"},
+            )
         except Exception as exc:
+            if state._cached_live_payload is not None:
+                return JSONResponse(
+                    content=state._cached_live_payload,
+                    headers={"Cache-Control": "public, max-age=5, stale-while-revalidate=60"},
+                )
             raise HTTPException(status_code=503, detail=f"Live data unavailable: {exc}") from exc
 
     @app.get("/live/stream")
@@ -885,7 +950,14 @@ def create_app(
                 arabic_only=arabic_only,
                 live_only=live_only,
             )
-            return JSONResponse(content=payload)
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            is_today_req = not date or date == today_str
+            cc = (
+                "public, max-age=30, stale-while-revalidate=120"
+                if is_today_req
+                else "public, max-age=300, stale-while-revalidate=1800"
+            )
+            return JSONResponse(content=payload, headers={"Cache-Control": cc})
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"WinWin data unavailable: {exc}") from exc
 
