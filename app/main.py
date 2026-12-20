@@ -58,6 +58,7 @@ class GatewayState:
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
         self._search_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._h2h_cache: Dict[str, tuple[float, float, Dict[str, Any]]] = {}
         self._last_live_snapshot: Dict[int, Tuple[str, Optional[int], Optional[int], str]] = {}
         self._live_seq: int = 1000
         self._cached_live_payload: Optional[Dict[str, Any]] = None
@@ -1302,65 +1303,117 @@ def create_app(
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
     ) -> JSONResponse:
+        norm_key = f"{home.strip().lower()}|{away.strip().lower()}|{(date or '').strip()[:10]}"
+        now_m = time.monotonic()
+        cached_h2h = state._h2h_cache.get(norm_key)
+        if cached_h2h is not None:
+            c_ts, c_ttl, c_payload = cached_h2h
+            if (now_m - c_ts) < c_ttl:
+                cc = (
+                    "public, max-age=1800, s-maxage=7200, stale-while-revalidate=7200"
+                    if c_payload.get("found")
+                    else "public, max-age=120, stale-while-revalidate=180"
+                )
+                return JSONResponse(content=c_payload, headers={"Cache-Control": cc})
+
+        # Translate Arabic names to English for Flashscore/365Scores/Score24 while keeping originals for FilGoal/Kooora
+        en_home = home
+        en_away = away
+        try:
+            from app.canonical import has_arabic_chars, resolve_english_name_wikidata
+
+            async def _maybe_en(name: str) -> str:
+                if not has_arabic_chars(name) or state.espn_client is None:
+                    return name
+                tr = await asyncio.wait_for(
+                    resolve_english_name_wikidata(name, state.espn_client),
+                    timeout=1.5,
+                )
+                return tr or name
+
+            en_home, en_away = await asyncio.gather(_maybe_en(home), _maybe_en(away))
+        except Exception:
+            en_home, en_away = home, away
+
+        async def _run_provider(name: str, coro: Any, timeout_s: float = 4.5) -> tuple[str, List[Dict[str, Any]]]:
+            try:
+                res = await asyncio.wait_for(coro, timeout=timeout_s)
+                if isinstance(res, dict) and res.get("found") and res.get("meetings"):
+                    return (name, list(res["meetings"]))
+            except asyncio.TimeoutError:
+                logger.warning("H2H provider %s timed out (%.1fs) for %s vs %s", name, timeout_s, home, away)
+            except Exception as exc:
+                logger.warning("H2H provider %s failed: %s", name, exc)
+            return (name, [])
+
+        tasks: List[Any] = []
+        if state.flashscore is not None:
+            tasks.append(_run_provider("flashscore", state.flashscore.get_h2h(home=en_home, away=en_away, date_str=date), 4.5))
+        if state.scores365 is not None:
+            tasks.append(_run_provider("365scores", state.scores365.get_h2h(home=en_home, away=en_away, date_str=date), 4.5))
+        if state.score24 is not None:
+            tasks.append(_run_provider("score24", state.score24.get_h2h(home=en_home, away=en_away), 3.5))
+        if state.kooora is not None:
+            tasks.append(_run_provider("kooora", state.kooora.get_h2h(home=home, away=away, date_str=date), 4.0))
+        if state.filgoal is not None:
+            tasks.append(_run_provider("filgoal", state.filgoal.get_h2h(home=home, away=away, date_str=date), 4.8))
+
+        results = await asyncio.gather(*tasks) if tasks else []
+        by_src = {src: items for src, items in results if items}
+
         merged: List[Dict[str, Any]] = []
-        seen_keys: set[str] = set()
+        seen_dated: set[str] = set()
+        dated_scores: set[str] = set()
+        seen_undated: set[str] = set()
         sources_used: List[str] = []
 
-        def _add_meetings(src: str, items: List[Dict[str, Any]]) -> None:
+        # Merge dated-first providers so dated meetings win over undated duplicates (e.g. FilGoal date='')
+        for src in ("flashscore", "365scores", "score24", "kooora", "filgoal"):
+            items = by_src.get(src) or []
             added_any = False
             for m in items:
-                k = f"{str(m.get('date') or '')[:10]}|{m.get('home_score')}-{m.get('away_score')}"
-                if k not in seen_keys:
-                    seen_keys.add(k)
-                    merged.append(m)
-                    added_any = True
+                d_str = str(m.get("date") or "").strip()[:10]
+                hs = m.get("home_score")
+                as_ = m.get("away_score")
+                score_sig = f"{hs}-{as_}"
+                rev_sig = f"{as_}-{hs}"
+                if d_str:
+                    k = f"{d_str}|{score_sig}"
+                    rk = f"{d_str}|{rev_sig}"
+                    if k not in seen_dated and rk not in seen_dated:
+                        seen_dated.add(k)
+                        dated_scores.add(score_sig)
+                        dated_scores.add(rev_sig)
+                        merged.append(m)
+                        added_any = True
+                else:
+                    if score_sig not in dated_scores and score_sig not in seen_undated and rev_sig not in seen_undated:
+                        seen_undated.add(score_sig)
+                        merged.append(m)
+                        added_any = True
             if added_any:
                 sources_used.append(src)
 
-        # Prioritize Score24.com FIRST as explicitly requested, then merge 365Scores & Flashscore
-        if state.score24 is not None:
-            try:
-                s24 = await state.score24.get_h2h(home=home, away=away)
-                if s24.get("found") and s24.get("meetings"):
-                    _add_meetings("score24", s24["meetings"])
-            except Exception as exc:
-                logger.warning("Score24 H2H fallback failed: %s", exc)
-        if state.scores365 is not None and len(merged) < 6:
-            try:
-                s365 = await state.scores365.get_h2h(home=home, away=away, date_str=date)
-                if s365.get("found") and s365.get("meetings"):
-                    _add_meetings("365scores", s365["meetings"])
-            except Exception as exc:
-                logger.warning("365Scores H2H fallback failed: %s", exc)
-        if state.kooora is not None and len(merged) < 8:
-            try:
-                kr = await state.kooora.get_h2h(home=home, away=away, date_str=date)
-                if kr.get("found") and kr.get("meetings"):
-                    _add_meetings("kooora", kr["meetings"])
-            except Exception as exc:
-                logger.warning("Kooora H2H fallback failed: %s", exc)
-        if state.filgoal is not None and len(merged) < 8:
-            try:
-                fg = await state.filgoal.get_h2h(home=home, away=away, date_str=date)
-                if fg.get("found") and fg.get("meetings"):
-                    _add_meetings("filgoal", fg["meetings"])
-            except Exception as exc:
-                logger.warning("FilGoal H2H fallback failed: %s", exc)
-        if state.flashscore is not None and len(merged) < 6:
-            try:
-                fs = await state.flashscore.get_h2h(home=home, away=away, date_str=date)
-                if fs.get("found") and fs.get("meetings"):
-                    _add_meetings("flashscore", fs["meetings"])
-            except Exception as exc:
-                logger.warning("Flashscore H2H fallback failed: %s", exc)
         merged.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
-        return JSONResponse(
-            content={
-                "source": "+".join(sources_used) if sources_used else "none",
-                "found": bool(merged),
-                "meetings": merged,
-            }
+        payload = {
+            "source": "+".join(sources_used) if sources_used else "none",
+            "found": bool(merged),
+            "meetings": merged,
+        }
+        ttl_s = 21600.0 if merged else 300.0
+        if len(state._h2h_cache) > 500:
+            # Drop oldest entries cheaply
+            oldest_keys = sorted(state._h2h_cache.keys(), key=lambda kk: state._h2h_cache[kk][0])[:100]
+            for kk in oldest_keys:
+                state._h2h_cache.pop(kk, None)
+        state._h2h_cache[norm_key] = (now_m, ttl_s, payload)
+
+        cc = (
+            "public, max-age=1800, s-maxage=7200, stale-while-revalidate=7200"
+            if merged
+            else "public, max-age=120, stale-while-revalidate=180"
         )
+        return JSONResponse(content=payload, headers={"Cache-Control": cc})
 
     @app.get("/fallback/momentum")
     async def fallback_momentum(
