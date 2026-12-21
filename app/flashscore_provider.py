@@ -81,21 +81,47 @@ def _match_fs_mena_league(raw_header: str) -> Optional[Tuple[str, str, str, str]
     return None
 
 
+def _parse_fs_any_league(raw_header: str) -> Optional[Tuple[str, str, str, str, bool]]:
+    """Parses any Flashscore.mobi men's senior league heading (`COUNTRY: League Name`).
+    Prefers exact MENA canonical metadata when recognized, excludes women/youth/reserves."""
+    hdr = re.sub(r"\s+", " ", (raw_header or "").strip())
+    up = hdr.upper()
+    if not up or any(k in up for k in _EXCLUDED_FS_KEYWORDS):
+        return None
+    mena = _match_fs_mena_league(hdr)
+    if mena is not None:
+        return mena[0], mena[1], mena[2], mena[3], True
+    # Generic men's senior league parsing
+    if ":" in hdr:
+        country_raw, league_raw = [p.strip() for p in hdr.split(":", 1)]
+        country = country_raw.title() if country_raw.isupper() else country_raw
+        name = re.sub(r"\s*-\s*Play\s*Offs?$", "", league_raw, flags=re.I).strip()
+    else:
+        country = ""
+        name = hdr
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{country}-{name}".lower()).strip("-")
+    if not slug or not name:
+        return None
+    return f"fs_{slug}", name, country, slug, False
+
+
 def parse_flashscore_arabic_html(
     html_text: str,
     *,
     target_date_utc: datetime,
     live_only: bool = False,
+    include_all: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Parses ultra-fast flashscore.mobi HTML (~300ms, 34-111KB) into normalized
-    Arabic / MENA / CAF / AFC matches with exact real-time minutes & red cards."""
+    """Parses ultra-fast flashscore.mobi HTML (~260-430ms, 21-116KB) into normalized
+    matches with exact Europe/Prague -> UTC times, real-time minutes & red cards.
+    When `include_all=True`, returns ALL men's senior leagues worldwide (Europe + Arabic + Africa)."""
     if not html_text:
         return []
     soup = BeautifulSoup(html_text, "html.parser")
     score_div = soup.find("div", id="score-data") or soup
     out: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
-    cur_league: Optional[Tuple[str, str, str, str]] = None
+    cur_league: Optional[Tuple[str, str, str, str, bool]] = None
     day_prefix = target_date_utc.strftime("%Y-%m-%d")
 
     for node in score_div.children:
@@ -104,7 +130,11 @@ def parse_flashscore_arabic_html(
             # Strip trailing "Standings" link text
             hdr = node.get_text(" ", strip=True)
             hdr = re.sub(r"\s*Standings\s*$", "", hdr, flags=re.I).strip()
-            cur_league = _match_fs_mena_league(hdr)
+            if include_all:
+                cur_league = _parse_fs_any_league(hdr)
+            else:
+                m_mena = _match_fs_mena_league(hdr)
+                cur_league = (*m_mena, True) if m_mena is not None else None
             continue
 
         if cur_league is None:
@@ -224,7 +254,7 @@ def parse_flashscore_arabic_html(
             if not utc_time:
                 utc_time = f"{day_prefix}T12:00:00Z"
 
-            cid, name_en, country, slug = cur_league
+            cid, name_en, country, slug, is_ar_lg = cur_league
             seen_ids.add(fs_id)
             out.append(
                 {
@@ -235,7 +265,7 @@ def parse_flashscore_arabic_html(
                     "leagueName": name_en,
                     "country": country,
                     "leagueSlug": slug,
-                    "is_arabic_league": True,
+                    "is_arabic_league": is_ar_lg,
                     "home": {
                         "id": f"fs_t_{_norm(home_name).replace(' ', '_')}",
                         "name": home_name,
@@ -282,22 +312,24 @@ class FlashscoreMobiProvider:
         *,
         date_str: Optional[str] = None,
         live_only: bool = False,
+        include_all: bool = False,
     ) -> Dict[str, Any]:
-        """Ultra-fast real-time Arabic/MENA/CAF/AFC matches from flashscore.mobi
-        (~275-420ms, exact live minutes, zero Cloudflare block)."""
+        """Ultra-fast real-time matches from flashscore.mobi (~260-430ms, zero Cloudflare block).
+        Covers -6 to +6 days in clean English with exact live minutes & red cards."""
         today_utc = datetime.now(timezone.utc)
         day_offset = 0
         target_dt = today_utc
         if date_str:
             try:
                 parsed = datetime.fromisoformat(date_str[:10]).date()
-                day_offset = (parsed - today_utc.date()).days
+                day_offset = max(-6, min(6, (parsed - today_utc.date()).days))
                 target_dt = datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
             except ValueError:
                 day_offset = 0
 
-        cache_key = f"fs_ar:{day_offset}:{int(live_only)}"
-        ttl = 10.0 if (live_only or day_offset == 0) else 120.0
+        scope = "all" if include_all else "ar"
+        cache_key = f"fs_{scope}:{day_offset}:{int(live_only)}"
+        ttl = 10.0 if (live_only or day_offset == 0) else 300.0
         now = time.monotonic()
         cached = self._ar_matches_cache.get(cache_key)
         if cached and (now - cached[0]) < ttl:
@@ -322,9 +354,11 @@ class FlashscoreMobiProvider:
                 resp.text,
                 target_date_utc=target_dt,
                 live_only=live_only,
+                include_all=include_all,
             )
             payload = {
                 "source": "flashscore_mobi",
+                "scope": scope,
                 "count": len(matches),
                 "date": target_dt.strftime("%Y-%m-%d"),
                 "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -333,8 +367,20 @@ class FlashscoreMobiProvider:
             self._ar_matches_cache[cache_key] = (now, payload)
             return payload
         except Exception as exc:
-            logger.warning("Flashscore arabic matches fetch failed: %s", exc)
+            logger.warning("Flashscore %s matches fetch failed: %s", scope, exc)
             return cached[1] if cached else {"source": "flashscore_mobi", "count": 0, "matches": []}
+
+    async def get_all_matches(
+        self,
+        *,
+        date_str: Optional[str] = None,
+        live_only: bool = False,
+    ) -> Dict[str, Any]:
+        return await self.get_arabic_matches(
+            date_str=date_str,
+            live_only=live_only,
+            include_all=True,
+        )
 
     async def start(self) -> None:
         if self._client is None:

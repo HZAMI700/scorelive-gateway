@@ -965,6 +965,26 @@ def create_app(
             headers={"Cache-Control": "public, max-age=8, stale-while-revalidate=20"},
         )
 
+    @app.get("/flashscore/all-matches")
+    async def flashscore_all_matches(
+        date: Optional[str] = Query(default=None),
+        live_only: bool = Query(default=False),
+    ) -> JSONResponse:
+        if state.flashscore is None:
+            raise HTTPException(status_code=503, detail="Flashscore provider not initialized")
+        payload = await state.flashscore.get_all_matches(
+            date_str=date,
+            live_only=live_only,
+        )
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        is_today = not date or date[:10] == today_str
+        cc = (
+            "public, max-age=10, stale-while-revalidate=25"
+            if (is_today or live_only)
+            else "public, max-age=300, stale-while-revalidate=1800"
+        )
+        return JSONResponse(content=payload, headers={"Cache-Control": cc})
+
     @app.get("/winwin/matches")
     async def winwin_matches(
         arabic_only: bool = Query(default=False),
