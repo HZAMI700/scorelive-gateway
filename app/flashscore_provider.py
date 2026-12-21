@@ -111,6 +111,7 @@ def parse_flashscore_arabic_html(
     target_date_utc: datetime,
     live_only: bool = False,
     include_all: bool = False,
+    minute_flip_tracker: Optional[Dict[str, Tuple[int, float]]] = None,
 ) -> List[Dict[str, Any]]:
     """Parses ultra-fast flashscore.mobi HTML (~260-430ms, 21-116KB) into normalized
     matches with exact Europe/Prague -> UTC times, real-time minutes & red cards.
@@ -214,6 +215,7 @@ def parse_flashscore_arabic_html(
                 away_score = int(m_sc.group(2))
 
             minute_val: Any = None
+            clock_secs: Optional[int] = None
             utc_time: Optional[str] = None
             if is_ht:
                 minute_val = "HT"
@@ -221,6 +223,27 @@ def parse_flashscore_arabic_html(
                 m_min = re.search(r"(\d+)", time_txt)
                 if m_min:
                     minute_val = int(m_min.group(1))
+                    if minute_flip_tracker is not None and 0 < minute_val <= 130:
+                        now_ep = time.time()
+                        prev = minute_flip_tracker.get(fs_id)
+                        if prev is not None:
+                            prev_min, flip_ep = prev
+                            if prev_min < minute_val and (minute_val - prev_min) <= 2:
+                                # Observed real minute flip! Stamp exact flip second
+                                flip_ep = now_ep
+                                minute_flip_tracker[fs_id] = (minute_val, flip_ep)
+                                clock_secs = minute_val * 60
+                            elif prev_min == minute_val:
+                                elapsed = int(max(0, min(59, now_ep - flip_ep)))
+                                clock_secs = minute_val * 60 + elapsed
+                            else:
+                                minute_flip_tracker[fs_id] = (minute_val, now_ep)
+                        else:
+                            # First sighting: record baseline minute with sentinel (-1) so we
+                            # only emit exact clockSeconds once a real minute flip is observed!
+                            minute_flip_tracker[fs_id] = (minute_val, -1.0)
+                        if prev is not None and prev[1] < 0 and prev[0] == minute_val:
+                            clock_secs = None
                 # Approximate kickoff UTC for age-guard / ordering
                 if isinstance(minute_val, int) and 0 < minute_val <= 130:
                     approx_kick = datetime.now(timezone.utc) - timedelta(minutes=minute_val)
@@ -287,6 +310,7 @@ def parse_flashscore_arabic_html(
                         "live": is_live,
                         "utcTime": utc_time,
                         "minute": minute_val,
+                        "clockSeconds": clock_secs,
                         "raw": time_txt or ("live" if is_live else ("ended" if is_finished else "sched")),
                     },
                 }
@@ -306,6 +330,7 @@ class FlashscoreMobiProvider:
         self._day_cache: Dict[int, Tuple[float, List[Dict[str, str]]]] = {}
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._ar_matches_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._minute_flip_ts: Dict[str, Tuple[int, float]] = {}
 
     async def get_arabic_matches(
         self,
@@ -350,11 +375,17 @@ class FlashscoreMobiProvider:
             resp = await self._client.get(url, timeout=6.0)
             if resp.status_code != 200:
                 return cached[1] if cached else {"source": "flashscore_mobi", "count": 0, "matches": []}
+            if len(self._minute_flip_ts) > 1500:
+                cutoff = time.time() - 14400
+                self._minute_flip_ts = {
+                    k: v for k, v in self._minute_flip_ts.items() if v[1] < 0 or v[1] > cutoff
+                }
             matches = parse_flashscore_arabic_html(
                 resp.text,
                 target_date_utc=target_dt,
                 live_only=live_only,
                 include_all=include_all,
+                minute_flip_tracker=self._minute_flip_ts,
             )
             payload = {
                 "source": "flashscore_mobi",
