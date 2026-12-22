@@ -1105,7 +1105,7 @@ class Scores365Provider:
 
         try:
             games, comps = await self._fetch_window_games(
-                target_dt - timedelta(days=1),
+                target_dt - timedelta(days=2),
                 target_dt + timedelta(days=1),
             )
             matched = self._match_candidate(
@@ -1370,7 +1370,7 @@ class Scores365Provider:
 
         try:
             games, comps = await self._fetch_window_games(
-                target_dt - timedelta(days=1),
+                target_dt - timedelta(days=2),
                 target_dt + timedelta(days=1),
             )
             matched = self._match_candidate(games, comps, home=home, away=away)
@@ -1483,7 +1483,7 @@ class Scores365Provider:
 
         try:
             games, comps = await self._fetch_window_games(
-                target_dt - timedelta(days=1),
+                target_dt - timedelta(days=2),
                 target_dt + timedelta(days=1),
             )
             matched = self._match_candidate(games, comps, home=home, away=away)
