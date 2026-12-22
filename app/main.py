@@ -25,7 +25,6 @@ from app.kooora_provider import KoooraLiveProvider
 from app.score24_provider import Score24H2HProvider
 from app.scores365_provider import Scores365Provider
 from app.security import verify_sofascore_signature
-from app.sofascore_provider import SofaScoreStatsProvider
 from app.winwin_provider import WinWinProvider, merge_winwin_into_live
 
 logger = logging.getLogger("scorelive.gateway")
@@ -55,7 +54,6 @@ class GatewayState:
         self.scores365: Optional[Scores365Provider] = None
         self.filgoal: Optional[FilGoalH2HProvider] = None
         self.kooora: Optional[KoooraLiveProvider] = None
-        self.sofascore_stats: Optional[SofaScoreStatsProvider] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
@@ -115,8 +113,6 @@ class GatewayState:
         await self.filgoal.start()
         self.kooora = KoooraLiveProvider()
         await self.kooora.start()
-        self.sofascore_stats = SofaScoreStatsProvider()
-        await self.sofascore_stats.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -150,8 +146,6 @@ class GatewayState:
             await self.filgoal.close()
         if self.kooora is not None:
             await self.kooora.close()
-        if self.sofascore_stats is not None:
-            await self.sofascore_stats.close()
 
     async def _poll_espn_live_loop(self) -> None:
         """Diffs live ESPN scoreboards and broadcasts score/status updates to connected WS/SSE clients."""
@@ -1565,16 +1559,17 @@ def create_app(
             }
         )
 
+    @app.get("/365/match-player-stats")
     @app.get("/sofascore/match-stats")
-    async def sofascore_match_stats(
+    async def match_player_stats_365(
         home: str = Query(..., min_length=2),
         away: str = Query(..., min_length=2),
         date: Optional[str] = Query(default=None),
         finished: bool = Query(default=False),
     ) -> JSONResponse:
-        if state.sofascore_stats is not None:
+        if state.scores365 is not None:
             try:
-                payload = await state.sofascore_stats.get_match_stats(
+                payload = await state.scores365.get_match_player_stats(
                     home=home,
                     away=away,
                     date_str=date,
@@ -1590,33 +1585,20 @@ def create_app(
                     cc = "public, max-age=180, stale-while-revalidate=180"
                 return JSONResponse(content=payload, headers={"Cache-Control": cc})
             except Exception as exc:
-                logger.warning("SofaScore match-stats failed: %s", exc)
+                logger.warning("365Scores match-player-stats failed: %s", exc)
         return JSONResponse(
-            content={"found": False, "source": "sofascore", "event_id": None, "team_stats": [], "home_players": [], "away_players": [], "shots": []},
-            headers={"Cache-Control": "public, max-age=120"},
-        )
-
-    @app.get("/sofascore/heatmap")
-    async def sofascore_heatmap(
-        event_id: int = Query(..., ge=1),
-        player_id: int = Query(..., ge=1),
-    ) -> JSONResponse:
-        if state.sofascore_stats is not None:
-            try:
-                payload = await state.sofascore_stats.get_player_heatmap(
-                    event_id=event_id,
-                    player_id=player_id,
-                )
-                cc = (
-                    "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400"
-                    if payload.get("found")
-                    else "public, max-age=300"
-                )
-                return JSONResponse(content=payload, headers={"Cache-Control": cc})
-            except Exception as exc:
-                logger.warning("SofaScore heatmap failed: %s", exc)
-        return JSONResponse(
-            content={"found": False, "source": "sofascore", "event_id": event_id, "player_id": player_id, "points": []},
+            content={
+                "found": False,
+                "source": "365scores",
+                "event_id": None,
+                "team_stats": [],
+                "home_players": [],
+                "away_players": [],
+                "venue": None,
+                "referee": None,
+                "precise_time": None,
+                "shots": [],
+            },
             headers={"Cache-Control": "public, max-age=120"},
         )
 

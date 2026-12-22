@@ -1428,3 +1428,241 @@ class Scores365Provider:
         except Exception as exc:
             logger.debug("365Scores get_match_stats failed for %s vs %s: %s", home, away, exc)
             return []
+
+    async def get_match_player_stats(
+        self,
+        home: str,
+        away: str,
+        date_str: Optional[str] = None,
+        finished: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetches real per-player stats (`26+` metrics), team stats (`80+`),
+        venue (capacity/attendance), official referee, preciseGameTime, and
+        yardFormation positions directly from 365Scores (works cleanly on Render!).
+        """
+        ck = f"ps365|{_norm_team(home)}|{_norm_team(away)}|{date_str or 'today'}"
+        now = time.monotonic()
+        cached = self._match_cache.get(ck)
+        if cached and (now - cached[0]) < cached[1]:
+            return cached[2]
+
+        empty: Dict[str, Any] = {
+            "found": False,
+            "source": "365scores",
+            "event_id": None,
+            "team_stats": [],
+            "home_players": [],
+            "away_players": [],
+            "venue": None,
+            "referee": None,
+            "precise_time": None,
+        }
+
+        target_dt = datetime.now(timezone.utc)
+        if date_str:
+            for fmt in ("%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"):
+                try:
+                    target_dt = datetime.strptime(date_str[:10], fmt).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+
+        def _parse_int(val: Any) -> int:
+            m = re.search(r"-?\d+", str(val or ""))
+            return int(m.group(0)) if m else 0
+
+        def _parse_pair(val: Any) -> Tuple[int, int]:
+            m = re.search(r"(\d+)\s*/\s*(\d+)", str(val or ""))
+            if m:
+                return int(m.group(1)), int(m.group(2))
+            return 0, 0
+
+        def _parse_float(val: Any) -> Optional[float]:
+            m = re.search(r"-?\d+(?:\.\d+)?", str(val or ""))
+            return round(float(m.group(0)), 2) if m else None
+
+        try:
+            games, comps = await self._fetch_window_games(
+                target_dt - timedelta(days=1),
+                target_dt + timedelta(days=1),
+            )
+            matched = self._match_candidate(games, comps, home=home, away=away)
+            if matched is None:
+                self._store_match_cache(ck, 180.0, empty)
+                return empty
+            gid, is_swapped = matched
+            if self._client is None:
+                await self.start()
+            assert self._client is not None
+
+            import asyncio
+            game_resp, stats_resp = await asyncio.gather(
+                self._client.get(
+                    f"{SCORES365_BASE}/web/game/?appTypeId=5&langId=1&gameId={gid}",
+                    timeout=6.5,
+                ),
+                self._client.get(
+                    f"{SCORES365_BASE}/web/game/stats/?appTypeId=5&langId=1&games={gid}",
+                    timeout=6.5,
+                ),
+            )
+            if game_resp.status_code != 200:
+                self._store_match_cache(ck, 120.0, empty)
+                return empty
+
+            g = (game_resp.json() or {}).get("game") or {}
+            members_by_id = {
+                m.get("id"): m for m in (g.get("members") or []) if isinstance(m, dict)
+            }
+            hc_raw = g.get("homeCompetitor") or {}
+            ac_raw = g.get("awayCompetitor") or {}
+            hc_id = hc_raw.get("id")
+            ac_id = ac_raw.get("id")
+
+            def _extract_players(comp: Dict[str, Any]) -> List[Dict[str, Any]]:
+                out: List[Dict[str, Any]] = []
+                lu_members = ((comp.get("lineups") or {}).get("members")) or []
+                for mem in lu_members:
+                    if not isinstance(mem, dict):
+                        continue
+                    mid = mem.get("id")
+                    info = members_by_id.get(mid, {})
+                    name = str(info.get("name") or "").strip()
+                    raw_stats = mem.get("stats") or []
+                    if not name or (not raw_stats and mem.get("ranking") in (None, 0, -1)):
+                        continue
+                    st_map: Dict[str, str] = {}
+                    all_list: List[Dict[str, str]] = []
+                    for st in raw_stats:
+                        if not isinstance(st, dict):
+                            continue
+                        sn = str(st.get("name") or "").strip()
+                        sv = str(st.get("value") or "").strip()
+                        if sn and sv:
+                            st_map[sn.lower()] = sv
+                            all_list.append({"name": sn, "value": sv})
+
+                    acc_pass, tot_pass = _parse_pair(st_map.get("passes completed"))
+                    tk_won, tk_tot = _parse_pair(st_map.get("tackles won"))
+                    dr_won, _ = _parse_pair(st_map.get("successful dribbles"))
+                    ae_won, _ = _parse_pair(st_map.get("aerial duels won"))
+                    gd_won, gd_tot = _parse_pair(st_map.get("ground duels won"))
+                    rating_raw = mem.get("ranking")
+                    rating = (
+                        round(float(rating_raw), 2)
+                        if isinstance(rating_raw, (int, float)) and rating_raw > 0
+                        else None
+                    )
+                    pos_obj = mem.get("position") or {}
+                    pos_str = str(
+                        pos_obj.get("shortName")
+                        or pos_obj.get("name")
+                        or info.get("positionName")
+                        or ""
+                    ).strip()
+                    out.append({
+                        "id": int(mid) if isinstance(mid, int) else 0,
+                        "name": name,
+                        "shortName": str(info.get("shortName") or name).strip(),
+                        "number": str(info.get("jerseyNumber") or ""),
+                        "position": pos_str,
+                        "sub": int(mem.get("status") or 0) == 2,
+                        "minutes": _parse_int(st_map.get("minutes")),
+                        "rating": rating,
+                        "goals": _parse_int(st_map.get("goals")),
+                        "assists": _parse_int(st_map.get("assists")),
+                        "shots": _parse_int(st_map.get("total shots")),
+                        "shotsOnTarget": _parse_int(st_map.get("shots on target")),
+                        "passes": tot_pass,
+                        "accuratePasses": acc_pass,
+                        "keyPasses": _parse_int(st_map.get("key passes")),
+                        "tackles": tk_tot if tk_tot else tk_won,
+                        "tacklesWon": tk_won,
+                        "interceptions": _parse_int(st_map.get("interceptions")),
+                        "recoveries": _parse_int(st_map.get("ball recovery")),
+                        "clearances": _parse_int(st_map.get("clearances")),
+                        "touches": _parse_int(st_map.get("touches")),
+                        "duelsWon": gd_won + ae_won,
+                        "duelsLost": max(0, gd_tot - gd_won),
+                        "aerialWon": ae_won,
+                        "dribblesWon": dr_won,
+                        "fouls": _parse_int(st_map.get("fouls made")),
+                        "wasFouled": _parse_int(st_map.get("was fouled")),
+                        "saves": _parse_int(st_map.get("goalkeeper saves")),
+                        "goalsPrevented": _parse_float(st_map.get("expected goals prevented")),
+                        "yard": mem.get("yardFormation"),
+                        "all_stats": all_list,
+                    })
+                out.sort(key=lambda p: (p.get("rating") or 0.0, p.get("minutes") or 0), reverse=True)
+                return out
+
+            home_players = _extract_players(ac_raw if is_swapped else hc_raw)
+            away_players = _extract_players(hc_raw if is_swapped else ac_raw)
+
+            team_groups_map: Dict[str, Dict[str, Any]] = {}
+            cat_names: Dict[int, str] = {
+                1: "Match overview",
+                2: "Attack & Shots",
+                3: "Passes & Play",
+                4: "Defense & Duels",
+                5: "Goalkeeping",
+            }
+            if stats_resp.status_code == 200:
+                raw_st = (stats_resp.json() or {}).get("statistics") or []
+                by_label: Dict[str, Dict[str, Any]] = {}
+                for st in raw_st:
+                    if not isinstance(st, dict):
+                        continue
+                    sname = str(st.get("name") or "").strip()
+                    sval = str(st.get("value") or "").strip()
+                    cid = st.get("competitorId")
+                    if not sname or not sval or cid not in (hc_id, ac_id):
+                        continue
+                    cat_id = int(st.get("categoryId") or 1)
+                    cat = "Match overview" if st.get("isTop") else cat_names.get(cat_id, "Match Stats")
+                    entry = by_label.setdefault(
+                        sname,
+                        {"cat": cat, "name": sname, "home": "", "away": "", "order": int(st.get("order") or 999)},
+                    )
+                    is_h = (cid == ac_id) if is_swapped else (cid == hc_id)
+                    if is_h:
+                        entry["home"] = sval
+                    else:
+                        entry["away"] = sval
+                for v in sorted(by_label.values(), key=lambda x: x["order"]):
+                    if v["home"] and v["away"]:
+                        grp = team_groups_map.setdefault(v["cat"], {"group": v["cat"], "items": []})
+                        grp["items"].append({"name": v["name"], "home": v["home"], "away": v["away"]})
+
+            team_stats = list(team_groups_map.values())
+            venue_obj = g.get("venue") if isinstance(g.get("venue"), dict) else None
+            venue_out = None
+            if venue_obj and venue_obj.get("name"):
+                venue_out = {
+                    "name": venue_obj.get("name"),
+                    "capacity": venue_obj.get("capacity"),
+                    "attendance": venue_obj.get("attendance"),
+                }
+            officials = g.get("officials") or []
+            referee = officials[0].get("name") if officials and isinstance(officials[0], dict) else None
+            precise_time = g.get("preciseGameTime") if isinstance(g.get("preciseGameTime"), dict) else None
+
+            found = bool(team_stats or home_players or away_players)
+            payload = {
+                "found": found,
+                "source": "365scores",
+                "event_id": gid,
+                "team_stats": team_stats,
+                "home_players": home_players,
+                "away_players": away_players,
+                "venue": venue_out,
+                "referee": referee,
+                "precise_time": precise_time,
+                "shots": [],
+            }
+            ttl = 21600.0 if (finished and found) else (35.0 if found else 180.0)
+            self._store_match_cache(ck, ttl, payload)
+            return payload
+        except Exception as exc:
+            logger.debug("365Scores get_match_player_stats failed for %s vs %s: %s", home, away, exc)
+            return empty
