@@ -248,7 +248,7 @@ class GatewayState:
             else asyncio.sleep(0, result=None)
         )
         fs_task = (
-            asyncio.wait_for(self.flashscore.get_arabic_matches(live_only=True), timeout=4.5)
+            asyncio.wait_for(self.flashscore.get_all_matches(live_only=True), timeout=5.0)
             if self.flashscore is not None
             else asyncio.sleep(0, result=None)
         )
@@ -373,18 +373,21 @@ class GatewayState:
         return payload
 
     async def _live_snapshot_loop(self) -> None:
-        """Continuously refreshes the RAM live snapshot every 25 seconds so `/live`
-        answers in <20ms and `/live/stream` pushes score/minute changes in real time."""
-        # Wait 12s after startup so Render's readiness /health check passes immediately
-        await asyncio.sleep(12.0)
+        """Continuously refreshes the RAM live snapshot (every 10s while live matches
+        or SSE subscribers are active, 25s when idle) so `/live` stays fresh and
+        `/live/stream` pushes score/minute deltas rapidly."""
+        await asyncio.sleep(10.0)
         while True:
+            live_count = 0
             try:
-                await self.refresh_live_snapshot()
+                snap = await self.refresh_live_snapshot()
+                live_count = int(snap.get("count") or 0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.debug("Live snapshot loop error (%s)", type(exc).__name__)
-            await asyncio.sleep(25.0)
+            interval = 10.0 if (live_count > 0 or self._live_sse_queues) else 25.0
+            await asyncio.sleep(interval)
 
 
 def create_app(

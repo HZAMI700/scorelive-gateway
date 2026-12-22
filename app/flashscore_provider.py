@@ -569,11 +569,38 @@ class FlashscoreMobiProvider:
                     p["formation_place"] = i + 1
             return players
 
-        if len(tables) >= 4:
-            home_starters = parse_table(tables[0], True)
-            home_subs = parse_table(tables[1], False)
-            away_starters = parse_table(tables[2], True)
-            away_subs = parse_table(tables[3], False)
+        if len(tables) >= 6:
+            # Modern Flashscore.mobi renders 6 tables:
+            # [0]=Home GK, [1]=Home Outfield (10), [2]=Home Subs,
+            # [3]=Away GK, [4]=Away Outfield (10), [5]=Away Subs
+            home_starters = parse_table(tables[0], True) + parse_table(tables[1], True)
+            home_subs = parse_table(tables[2], False)
+            away_starters = parse_table(tables[3], True) + parse_table(tables[4], True)
+            away_subs = parse_table(tables[5], False)
+            for lst in (home_starters, away_starters):
+                lst.sort(key=lambda p: (0 if p["position"] == "GK" else 1, p["formation_place"] or 99))
+                for i, p in enumerate(lst):
+                    p["formation_place"] = i + 1
+        elif len(tables) == 4:
+            # Legacy 4-table layout: check whether tables[0] is a single GK row
+            t0 = parse_table(tables[0], True)
+            t1 = parse_table(tables[1], True)
+            t2 = parse_table(tables[2], True)
+            t3 = parse_table(tables[3], True)
+            if len(t0) == 1 and len(t1) >= 8 and len(t2) == 1 and len(t3) >= 8:
+                home_starters = t0 + t1
+                away_starters = t2 + t3
+                home_subs = []
+                away_subs = []
+            else:
+                home_starters = t0
+                home_subs = parse_table(tables[1], False)
+                away_starters = t2
+                away_subs = parse_table(tables[3], False)
+            for lst in (home_starters, away_starters):
+                lst.sort(key=lambda p: (0 if p["position"] == "GK" else 1, p["formation_place"] or 99))
+                for i, p in enumerate(lst):
+                    p["formation_place"] = i + 1
         else:
             home_starters = parse_table(tables[0] if len(tables) > 0 else None, True)
             away_starters = parse_table(tables[1] if len(tables) > 1 else None, True)
