@@ -695,21 +695,26 @@ class FirebasePushDispatcher:
             rendered = render_push_payload(ev, loc)
             for i in range(0, len(batch_all), 500):
                 batch = batch_all[i : i + 500]
-                msg = messaging.MulticastMessage(
-                    tokens=[x["token"] for x in batch],
-                    notification=messaging.Notification(
+                # Auto-route legacy FCM registration tokens (contain ':') vs
+                # modern Firebase Installation IDs (FIDs, no ':').
+                # Ordering tokens before fids matches firebase-admin response ordering.
+                tok_items = [x for x in batch if ":" in x["token"]]
+                fid_items = [x for x in batch if ":" not in x["token"]]
+                ordered = tok_items + fid_items
+                msg_kwargs: Dict[str, Any] = {
+                    "notification": messaging.Notification(
                         title=rendered["title"],
                         body=rendered["body"],
                     ),
-                    data=rendered["data"],
-                    android=messaging.AndroidConfig(
+                    "data": rendered["data"],
+                    "android": messaging.AndroidConfig(
                         priority="high",
                         notification=messaging.AndroidNotification(
                             tag=rendered["androidTag"],
                             channel_id=ANDROID_CHANNEL_ID,
                         ),
                     ),
-                    apns=messaging.APNSConfig(
+                    "apns": messaging.APNSConfig(
                         headers={
                             "apns-collapse-id": rendered["apnsCollapseId"],
                             "apns-priority": "10",
@@ -718,15 +723,20 @@ class FirebasePushDispatcher:
                             aps=messaging.Aps(sound="default", thread_id=str(ev["matchId"]))
                         ),
                     ),
-                )
+                }
+                if tok_items:
+                    msg_kwargs["tokens"] = [x["token"] for x in tok_items]
+                if fid_items:
+                    msg_kwargs["fids"] = [x["token"] for x in fid_items]
+                msg = messaging.MulticastMessage(**msg_kwargs)
                 resp = messaging.send_each_for_multicast(msg)
                 sent += int(resp.success_count)
                 for idx, r in enumerate(resp.responses):
                     if not r.success and r.exception is not None:
                         err_name = type(r.exception).__name__
-                        if "Unregistered" in err_name or "InvalidArgument" in err_name:
-                            owner = batch[idx]["uid"]
-                            dead_by_uid.setdefault(owner, []).append(batch[idx]["token"])
+                        if "Unregistered" in err_name or "InvalidArgument" in err_name or "NotFound" in err_name:
+                            owner = ordered[idx]["uid"]
+                            dead_by_uid.setdefault(owner, []).append(ordered[idx]["token"])
         return sent, dead_by_uid
 
     async def process_live_matches(self, matches: List[Dict[str, Any]]) -> int:
