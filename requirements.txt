@@ -9,4 +9,5 @@ curl_cffi>=0.7.0
 scrapling>=0.4.0
 pillow>=10.0.0
 beautifulsoup4>=4.12.0
+firebase-admin>=6.6.0,<8.0.0
 pytest>=8.0.0,<9.0.0

@@ -22,6 +22,7 @@ from app.filgoal_provider import FilGoalH2HProvider
 from app.flashscore_provider import FlashscoreMobiProvider
 from app.fotmob_provider import FotMobLiveProvider
 from app.kooora_provider import KoooraLiveProvider
+from app.push_dispatcher import FirebasePushDispatcher
 from app.score24_provider import Score24H2HProvider
 from app.scores365_provider import Scores365Provider
 from app.security import verify_sofascore_signature
@@ -54,6 +55,7 @@ class GatewayState:
         self.scores365: Optional[Scores365Provider] = None
         self.filgoal: Optional[FilGoalH2HProvider] = None
         self.kooora: Optional[KoooraLiveProvider] = None
+        self.push: Optional[FirebasePushDispatcher] = None
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._espn_poll_task: Optional[asyncio.Task[None]] = None
         self._live_snapshot_task: Optional[asyncio.Task[None]] = None
@@ -113,6 +115,14 @@ class GatewayState:
         await self.filgoal.start()
         self.kooora = KoooraLiveProvider()
         await self.kooora.start()
+
+        async def _fetch_push_events(match_id: str, home_name: str, away_name: str) -> Dict[str, Any]:
+            if self.flashscore is not None and match_id.startswith("fs_"):
+                return await self.flashscore.get_match_extra(home=home_name, away=away_name)
+            return {"events": []}
+
+        self.push = FirebasePushDispatcher(event_fetcher=_fetch_push_events)
+        self.push.start()
         if self._injected_client is None and self.uses_scraper:
             self._poll_task = asyncio.create_task(self._poll_changes_loop())
         if self._injected_espn_client is None and self.uses_espn:
@@ -370,6 +380,8 @@ class GatewayState:
                     q.put_nowait(frame)
                 except asyncio.QueueFull:
                     pass
+        if self.push is not None:
+            asyncio.create_task(self.push.process_live_matches(matches))
         return payload
 
     async def _live_snapshot_loop(self) -> None:
@@ -440,6 +452,12 @@ def create_app(
         except ValueError:
             payload = {"error": {"code": "upstream_invalid", "message": "Invalid JSON from scraper"}}
         return JSONResponse(status_code=resp.status_code, content=payload)
+
+    @app.get("/push/status")
+    async def push_status() -> Dict[str, Any]:
+        if state.push is None:
+            return {"enabled": False, "mode": "render_free_fcm", "initNote": "not_started"}
+        return state.push.status()
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
