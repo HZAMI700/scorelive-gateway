@@ -41,6 +41,96 @@ def norm_person(raw: Optional[str]) -> str:
     return s.strip("_")
 
 
+_TEAM_AR_EN_ALIASES: Dict[str, str] = {
+    "النادي الصفاقسي": "cs sfaxien",
+    "الصفاقسي": "cs sfaxien",
+    "الترجي الرياضي التونسي": "esperance tunis",
+    "الترجي التونسي": "esperance tunis",
+    "الترجي": "esperance tunis",
+    "النادي الإفريقي": "club africain",
+    "النادي الافريقي": "club africain",
+    "الإفريقي": "club africain",
+    "الافريقي": "club africain",
+    "النجم الرياضي الساحلي": "etoile sahel",
+    "النجم الساحلي": "etoile sahel",
+    "الأولمبي الباجي": "olympique beja",
+    "الاولمبي الباجي": "olympique beja",
+    "الملعب التونسي": "stade tunisien",
+    "الاتحاد المنستيري": "us monastir",
+    "النادي البنزرتي": "ca bizertin",
+    "الأهلي": "al ahly",
+    "الاهلي": "al ahly",
+    "الأهلي المصري": "al ahly",
+    "الزمالك": "zamalek",
+    "بيراميدز": "pyramids",
+    "الوداد الرياضي": "wydad casablanca",
+    "الوداد": "wydad casablanca",
+    "الرجاء الرياضي": "raja casablanca",
+    "الرجاء": "raja casablanca",
+    "الجيش الملكي": "as far rabat",
+    "نهضة بركان": "rs berkane",
+    "الهلال": "al hilal",
+    "النصر": "al nassr",
+    "الاتحاد": "al ittihad",
+    "مولودية الجزائر": "mc alger",
+    "شباب بلوزداد": "cr belouizdad",
+    "اتحاد العاصمة": "usm alger",
+    "شبيبة القبائل": "js kabylie",
+    "برشلونة": "barcelona",
+    "ريال مدريد": "real madrid",
+    "مانشستر سيتي": "manchester city",
+    "مانشستر يونايتد": "manchester united",
+    "ليفربول": "liverpool",
+    "أرسنال": "arsenal",
+    "ارسنال": "arsenal",
+    "تشيلسي": "chelsea",
+    "توتنهام": "tottenham",
+    "بايرن ميونخ": "bayern munich",
+    "باريس سان جيرمان": "paris saint germain",
+    "إنتر ميلان": "inter milan",
+    "يوفنتوس": "juventus",
+    "ميلان": "ac milan",
+}
+
+_TEAM_STOP_RE = re.compile(
+    r"\b(fc|sc|cf|cs|ac|as|us|ca|es|cd|ud|rc|rcd|afc|ssc|fk|sk|bk|ik|club|sporting|sportif|sportive|olympique|de|el|al|the|st|fs|t)\b"
+)
+
+
+def norm_team_key(raw: Optional[str]) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("fs_t_"):
+        txt = txt[5:].replace("_", " ")
+    # Normalize Arabic diacritics & alif/ta variants
+    txt = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", txt)
+    mapped = _TEAM_AR_EN_ALIASES.get(txt)
+    if mapped:
+        txt = mapped
+    else:
+        for ar_k, en_v in _TEAM_AR_EN_ALIASES.items():
+            if ar_k in txt:
+                txt = en_v
+                break
+    s = unicodedata.normalize("NFD", txt)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
+    s = re.sub(r"[^a-z0-9\u0600-\u06ff\s]+", " ", s)
+    core = re.sub(r"\s+", " ", _TEAM_STOP_RE.sub(" ", s)).strip()
+    out = core if len(core) >= 3 else re.sub(r"\s+", " ", s).strip()
+    return out.replace(" ", "")
+
+
+def same_team_key(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 5 and len(b) >= 5 and (a in b or b in a):
+        return True
+    return False
+
+
 def parse_minute(raw: Any) -> int:
     if isinstance(raw, (int, float)):
         return max(0, int(round(raw)))
@@ -389,14 +479,38 @@ def should_notify_device(sub: Dict[str, Any], ev: Dict[str, Any]) -> bool:
         return False
 
     team_ids = set(str(x) for x in (sub.get("teamIds") or []))
-    player_ids = set(str(x) for x in (sub.get("playerIds") or []))
+    team_name_keys = [
+        k for k in (norm_team_key(x) for x in (sub.get("teamNames") or [])) if k
+    ]
+    # Also derive name keys from `fs_t_*` IDs if stored in teamIds
+    for tid in team_ids:
+        if tid.startswith("fs_t_"):
+            tk = norm_team_key(tid)
+            if tk:
+                team_name_keys.append(tk)
 
-    follows_home = str(ev.get("homeTeamId") or "") in team_ids
-    follows_away = str(ev.get("awayTeamId") or "") in team_ids
+    player_ids = set(str(x) for x in (sub.get("playerIds") or []))
+    player_name_keys = {
+        k for k in (norm_person(x) for x in (sub.get("playerNames") or [])) if k
+    }
+
+    home_id = str(ev.get("homeTeamId") or "")
+    away_id = str(ev.get("awayTeamId") or "")
+    home_nk = norm_team_key(ev.get("homeTeamName"))
+    away_nk = norm_team_key(ev.get("awayTeamName"))
+
+    follows_home = (home_id in team_ids) or (
+        bool(home_nk) and any(same_team_key(home_nk, k) for k in team_name_keys)
+    )
+    follows_away = (away_id in team_ids) or (
+        bool(away_nk) and any(same_team_key(away_nk, k) for k in team_name_keys)
+    )
     pid = str(ev.get("playerId") or "")
     aid = str(ev.get("assistPlayerId") or "")
-    follows_scorer = bool(pid and pid in player_ids)
-    follows_assister = bool(aid and aid in player_ids)
+    p_nk = norm_person(ev.get("playerName"))
+    a_nk = norm_person(ev.get("assistPlayerName"))
+    follows_scorer = bool((pid and pid in player_ids) or (p_nk and p_nk in player_name_keys))
+    follows_assister = bool((aid and aid in player_ids) or (a_nk and a_nk in player_name_keys))
 
     if not (follows_home or follows_away or follows_scorer or follows_assister):
         return False
@@ -646,13 +760,126 @@ class FirebasePushDispatcher:
                 "uid": doc.id,
                 "tokens": tokens,
                 "teamIds": [str(x) for x in (d.get("teamIds") or [])],
+                "teamNames": [str(x) for x in (d.get("teamNames") or []) if x],
                 "playerIds": [str(x) for x in (d.get("playerIds") or [])],
+                "playerNames": [str(x) for x in (d.get("playerNames") or []) if x],
                 "leagueIds": [str(x) for x in (d.get("leagueIds") or [])],
                 "eventPrefs": dict(d.get("eventPrefs") or {}),
                 "localeCode": str(d.get("localeCode") or "en"),
                 "notificationsEnabled": d.get("notificationsEnabled", True) is not False,
             })
         return out
+
+    def register_device_sync(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Server-authoritative device registration (bypasses client Anonymous Auth failures)."""
+        if not self._enabled or self._db is None:
+            return {"ok": False, "error": "push_disabled"}
+        device_id = re.sub(r"[^a-zA-Z0-9_:-]", "_", str(payload.get("deviceId") or "").strip())[:120]
+        token = str(payload.get("token") or "").strip()
+        if not device_id or not token:
+            return {"ok": False, "error": "missing_device_or_token"}
+        allowed_keys = ("match_start", "goal", "assist", "red_card", "half_time", "match_over")
+        raw_prefs = payload.get("eventPrefs") if isinstance(payload.get("eventPrefs"), dict) else {}
+        clean_prefs = {k: bool(raw_prefs.get(k, True)) for k in allowed_keys}
+        loc = str(payload.get("localeCode") or "en")
+        safe_loc = loc if loc in ("ar", "fr") else "en"
+        enabled = payload.get("notificationsEnabled", True) is not False
+        team_ids = [str(x).strip() for x in (payload.get("teamIds") or []) if str(x).strip()][:200]
+        team_names = [str(x).strip() for x in (payload.get("teamNames") or []) if str(x).strip()][:200]
+        player_ids = [str(x).strip() for x in (payload.get("playerIds") or []) if str(x).strip()][:200]
+        player_names = [str(x).strip() for x in (payload.get("playerNames") or []) if str(x).strip()][:200]
+        league_ids = [str(x).strip() for x in (payload.get("leagueIds") or []) if str(x).strip()][:100]
+        doc_data = {
+            "tokens": [token],
+            "teamIds": team_ids,
+            "teamNames": team_names,
+            "playerIds": player_ids,
+            "playerNames": player_names,
+            "leagueIds": league_ids,
+            "eventPrefs": clean_prefs,
+            "localeCode": safe_loc,
+            "countryCode": str(payload.get("countryCode") or "")[:4].upper(),
+            "notificationsEnabled": enabled,
+            "updatedAt": self._firestore_mod.SERVER_TIMESTAMP,
+        }
+        self._db.collection("devices").document(device_id).set(doc_data, merge=True)
+        # Immediately refresh RAM cache so the very next 10s tick sees this device!
+        self._cached_subs = self._fetch_devices_sync()
+        self._cached_subs_ts = time.monotonic()
+        return {
+            "ok": True,
+            "deviceId": device_id,
+            "subscribedDevicesCached": len(self._cached_subs),
+            "teamsCount": len(team_ids),
+            "teamNamesCount": len(team_names),
+        }
+
+    def send_test_push_sync(
+        self,
+        token: str,
+        locale_code: str = "en",
+        sample_team: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Sends a real high-priority FCM test notification to verify end-to-end delivery."""
+        if not self._enabled or self._messaging is None:
+            return {"ok": False, "error": "push_disabled"}
+        tok = str(token or "").strip()
+        if not tok:
+            return {"ok": False, "error": "missing_token"}
+        loc = locale_code if locale_code in ("ar", "fr") else "en"
+        team_label = (sample_team or "ScoreLive").strip()
+        if loc == "ar":
+            title = f"اختبار الإشعارات • {team_label}"
+            body = "الإشعارات تعمل بنجاح! ستصلك الأهداف والبطاقات ونتائج فرقك المتابعة فوراً."
+        elif loc == "fr":
+            title = f"Test notification • {team_label}"
+            body = "Les notifications fonctionnent ! Vous recevrez les buts et résultats en direct."
+        else:
+            title = f"Test Notification • {team_label}"
+            body = "Push alerts are active! You will receive live goals, red cards & match results."
+        messaging = self._messaging
+        msg_kwargs: Dict[str, Any] = {
+            "notification": messaging.Notification(title=title, body=body),
+            "data": {
+                "eventType": "test",
+                "matchId": "",
+                "route": "/",
+                "tag": "scorelive_test",
+            },
+            "android": messaging.AndroidConfig(
+                priority="high",
+                notification=messaging.AndroidNotification(
+                    tag="scorelive_test",
+                    channel_id=ANDROID_CHANNEL_ID,
+                ),
+            ),
+            "apns": messaging.APNSConfig(
+                headers={"apns-priority": "10"},
+                payload=messaging.APNSPayload(aps=messaging.Aps(sound="default")),
+            ),
+        }
+        if ":" in tok:
+            msg_kwargs["token"] = tok
+        else:
+            msg_kwargs["tokens"] = [tok]
+        try:
+            if "token" in msg_kwargs:
+                msg_id = messaging.send(messaging.Message(**msg_kwargs))
+                return {"ok": True, "messageId": str(msg_id)}
+            msg = messaging.MulticastMessage(
+                fids=[tok],
+                notification=msg_kwargs["notification"],
+                data=msg_kwargs["data"],
+                android=msg_kwargs["android"],
+                apns=msg_kwargs["apns"],
+            )
+            resp = messaging.send_each_for_multicast(msg)
+            if resp.success_count > 0:
+                return {"ok": True, "messageId": "fid_sent"}
+            err = resp.responses[0].exception if resp.responses else None
+            return {"ok": False, "error": type(err).__name__ if err else "send_failed"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def _get_match_state_sync(self, match_id: str) -> Optional[MatchSnapshot]:
         if match_id in self._ram_states:
@@ -757,7 +984,14 @@ class FirebasePushDispatcher:
                 return 0
 
             watched_teams = {t for s in self._cached_subs for t in s["teamIds"]}
-            has_watched_players = any(s["playerIds"] for s in self._cached_subs)
+            watched_team_name_keys = [
+                k
+                for s in self._cached_subs
+                for raw_t in [*(s.get("teamNames") or []), *(x for x in s["teamIds"] if x.startswith("fs_t_"))]
+                for k in (norm_team_key(raw_t),)
+                if k
+            ]
+            has_watched_players = any(s["playerIds"] or s.get("playerNames") for s in self._cached_subs)
 
             for m in matches:
                 match_id = str(m.get("id") or "").strip()
@@ -767,7 +1001,17 @@ class FirebasePushDispatcher:
                 away = m.get("away") or {}
                 home_id = str(home.get("id") or "").strip()
                 away_id = str(away.get("id") or "").strip()
-                if not (home_id in watched_teams or away_id in watched_teams or has_watched_players):
+                home_name = str(home.get("name") or home.get("shortName") or "Home")
+                away_name = str(away.get("name") or away.get("shortName") or "Away")
+                home_nk = norm_team_key(home_name)
+                away_nk = norm_team_key(away_name)
+                team_watched = (
+                    home_id in watched_teams
+                    or away_id in watched_teams
+                    or (bool(home_nk) and any(same_team_key(home_nk, k) for k in watched_team_name_keys))
+                    or (bool(away_nk) and any(same_team_key(away_nk, k) for k in watched_team_name_keys))
+                )
+                if not (team_watched or has_watched_players):
                     continue
                 st_raw = m.get("status")
                 status = map_status(st_raw)
@@ -778,8 +1022,6 @@ class FirebasePushDispatcher:
                 home_score = int(home.get("score") or 0)
                 away_score = int(away.get("score") or 0)
                 minute = parse_minute(st_raw.get("minute") if isinstance(st_raw, dict) else m.get("minute"))
-                home_name = str(home.get("name") or home.get("shortName") or "Home")
-                away_name = str(away.get("name") or away.get("shortName") or "Away")
 
                 goals = list(prev.goals) if prev else []
                 red_cards = list(prev.red_cards) if prev else []

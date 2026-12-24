@@ -483,6 +483,40 @@ def create_app(
             return {"enabled": False, "mode": "render_free_fcm", "initNote": "not_started"}
         return state.push.status()
 
+    @app.post("/push/register")
+    async def push_register(request: Request) -> JSONResponse:
+        if state.push is None:
+            return JSONResponse(status_code=503, content={"ok": False, "error": "push_not_started"})
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="invalid_json")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="invalid_payload")
+        res = await asyncio.to_thread(state.push.register_device_sync, body)
+        return JSONResponse(status_code=200 if res.get("ok") else 400, content=res)
+
+    @app.post("/push/test")
+    async def push_test(request: Request) -> JSONResponse:
+        if state.push is None:
+            return JSONResponse(status_code=503, content={"ok": False, "error": "push_not_started"})
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="invalid_json")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="invalid_payload")
+        token = str(body.get("token") or "").strip()
+        locale = str(body.get("localeCode") or "en")
+        sample_team = body.get("teamName")
+        res = await asyncio.to_thread(
+            state.push.send_test_push_sync,
+            token,
+            locale,
+            str(sample_team) if sample_team else None,
+        )
+        return JSONResponse(status_code=200 if res.get("ok") else 400, content=res)
+
     @app.get("/health")
     async def health() -> Dict[str, Any]:
         upstream_ok = False
