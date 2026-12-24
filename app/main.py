@@ -1654,6 +1654,258 @@ def create_app(
             headers={"Cache-Control": "public, max-age=120"},
         )
 
+    @app.get("/v2/day")
+    async def v2_day_bundle(
+        dates: Optional[str] = Query(default=None),
+    ) -> JSONResponse:
+        """Single-call aggregated day bundle (ESPN all/scoreboard compact +
+        Flashscore ALL men's matches + LiveScore badges + /live RAM snapshot)
+        in ONE response, cached in RAM + Cloudflare Edge for sub-250ms day switching."""
+        today_compact = datetime.now(timezone.utc).strftime("%Y%m%d")
+        clean_dates = re.sub(r"[^0-9]", "", (dates or today_compact))[:8]
+        if len(clean_dates) != 8:
+            clean_dates = today_compact
+        iso_date = f"{clean_dates[:4]}-{clean_dates[4:6]}-{clean_dates[6:8]}"
+        is_today = clean_dates == today_compact
+        cache_key = f"v2_day|{clean_dates}"
+        ram_ttl = 10.0 if is_today else 300.0
+        cached = state._search_cache.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) < ram_ttl:
+            cc = (
+                "public, max-age=12, s-maxage=25, stale-while-revalidate=25"
+                if is_today
+                else "public, max-age=300, s-maxage=1800, stale-while-revalidate=1800"
+            )
+            return JSONResponse(content=cached[1], headers={"Cache-Control": cc})
+
+        async def _fetch_espn_compact() -> Optional[Dict[str, Any]]:
+            if state.espn_client is None:
+                return None
+            try:
+                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={clean_dates}"
+                resp = await asyncio.wait_for(
+                    state.espn_client.get(
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0"},
+                    ),
+                    timeout=6.0,
+                )
+                if resp.status_code != 200:
+                    return None
+                raw = resp.json()
+
+                def _compact_lg(lg: Any) -> Optional[Dict[str, Any]]:
+                    if not isinstance(lg, dict):
+                        return None
+                    logos = lg.get("logos") if isinstance(lg.get("logos"), list) else []
+                    out_lg: Dict[str, Any] = {
+                        "id": lg.get("id") or "",
+                        "slug": lg.get("slug") or "",
+                        "name": lg.get("name") or lg.get("shortName") or lg.get("abbreviation") or "",
+                        "shortName": lg.get("shortName") or lg.get("name") or "",
+                    }
+                    if lg.get("abbreviation"):
+                        out_lg["abbreviation"] = lg["abbreviation"]
+                    if lg.get("country"):
+                        out_lg["country"] = lg["country"]
+                    if logos:
+                        out_lg["logos"] = [
+                            {"href": l.get("href") or "", "rel": l.get("rel") or []}
+                            for l in logos[:2]
+                            if isinstance(l, dict)
+                        ]
+                    return out_lg if (out_lg["id"] or out_lg["slug"]) else None
+
+                compact_leagues = [
+                    x for x in (_compact_lg(lg) for lg in (raw.get("leagues") or [])) if x is not None
+                ]
+                compact_events = []
+                for ev in raw.get("events") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    comps = ev.get("competitions") or []
+                    if not comps or not isinstance(comps[0], dict):
+                        continue
+                    comp = comps[0]
+                    ev_lg = _compact_lg(ev.get("league") or comp.get("league"))
+                    competitors = []
+                    for cp in comp.get("competitors") or []:
+                        if not isinstance(cp, dict):
+                            continue
+                        t = cp.get("team") if isinstance(cp.get("team"), dict) else {}
+                        t_logos = t.get("logos") if isinstance(t.get("logos"), list) else []
+                        logo = t.get("logo") or (t_logos[0].get("href") if t_logos and isinstance(t_logos[0], dict) else "")
+                        t_obj: Dict[str, Any] = {
+                            "id": t.get("id") or cp.get("id") or "",
+                            "displayName": t.get("displayName") or t.get("name") or "",
+                            "abbreviation": t.get("abbreviation") or "",
+                        }
+                        if t.get("shortDisplayName"):
+                            t_obj["shortDisplayName"] = t["shortDisplayName"]
+                        if t.get("color"):
+                            t_obj["color"] = t["color"]
+                        if logo:
+                            t_obj["logo"] = logo
+                        competitors.append(
+                            {
+                                "id": cp.get("id") or t.get("id") or "",
+                                "homeAway": cp.get("homeAway") or "",
+                                "score": cp.get("score") if cp.get("score") is not None else "",
+                                "team": t_obj,
+                            }
+                        )
+                    details = []
+                    for dt in comp.get("details") or []:
+                        if not isinstance(dt, dict):
+                            continue
+                        if dt.get("redCard") is True or dt.get("scoringPlay") is True:
+                            athletes = dt.get("athletesInvolved") if isinstance(dt.get("athletesInvolved"), list) else []
+                            details.append(
+                                {
+                                    "redCard": dt.get("redCard") is True,
+                                    "scoringPlay": dt.get("scoringPlay") is True,
+                                    "team": {"id": (dt.get("team") or {}).get("id") or ""},
+                                    "clock": {"displayValue": (dt.get("clock") or {}).get("displayValue") or ""},
+                                    "athletesInvolved": [
+                                        {
+                                            "displayName": a.get("displayName") or a.get("shortName") or "",
+                                            "shortName": a.get("shortName") or "",
+                                        }
+                                        for a in athletes[:1]
+                                        if isinstance(a, dict)
+                                    ],
+                                }
+                            )
+                    broadcasts = [
+                        {"names": b["names"]}
+                        for b in (comp.get("broadcasts") or [])
+                        if isinstance(b, dict) and isinstance(b.get("names"), list) and b["names"]
+                    ]
+                    st = comp.get("status") if isinstance(comp.get("status"), dict) else {}
+                    st_type = st.get("type") if isinstance(st.get("type"), dict) else {}
+                    comp_obj: Dict[str, Any] = {
+                        "id": comp.get("id") or ev.get("id") or "",
+                        "uid": comp.get("uid") or ev.get("uid") or "",
+                        "date": comp.get("date") or ev.get("date") or "",
+                        "status": {
+                            "clock": st.get("clock") if st.get("clock") is not None else 0,
+                            "displayClock": st.get("displayClock") or "",
+                            "period": st.get("period") if st.get("period") is not None else 0,
+                            "type": {
+                                "state": st_type.get("state") or "",
+                                "name": st_type.get("name") or "",
+                                "shortDetail": st_type.get("shortDetail") or "",
+                                "completed": st_type.get("completed") is True,
+                            },
+                        },
+                        "competitors": competitors,
+                    }
+                    venue = comp.get("venue") if isinstance(comp.get("venue"), dict) else None
+                    if venue and venue.get("fullName"):
+                        comp_obj["venue"] = {"fullName": venue["fullName"]}
+                    if broadcasts:
+                        comp_obj["broadcasts"] = broadcasts
+                    if details:
+                        comp_obj["details"] = details
+                    ev_obj: Dict[str, Any] = {
+                        "id": ev.get("id") or "",
+                        "uid": ev.get("uid") or "",
+                        "date": ev.get("date") or "",
+                        "competitions": [comp_obj],
+                    }
+                    if ev_lg:
+                        ev_obj["league"] = ev_lg
+                    compact_events.append(ev_obj)
+                return {
+                    "dates": clean_dates,
+                    "fetchedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "leagues": compact_leagues,
+                    "events": compact_events,
+                }
+            except Exception:
+                return None
+
+        async def _fetch_fs() -> Optional[Dict[str, Any]]:
+            if state.flashscore is None:
+                return None
+            try:
+                return await asyncio.wait_for(
+                    state.flashscore.get_all_matches(date_str=iso_date),
+                    timeout=7.5,
+                )
+            except Exception:
+                return None
+
+        async def _fetch_ls() -> Optional[Dict[str, Any]]:
+            if state.espn_client is None:
+                return None
+            try:
+                url = f"https://prod-cdn-public-api.livescore.com/v1/api/app/date/soccer/{clean_dates}/1?countryCode=US&locale=en"
+                resp = await asyncio.wait_for(
+                    state.espn_client.get(
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0"},
+                    ),
+                    timeout=4.5,
+                )
+                if resp.status_code != 200:
+                    return None
+                raw = resp.json()
+                matches = []
+                img_prefix = "https://storage.livescore.com/images/team/high/"
+                for stg in raw.get("Stages") or []:
+                    if not isinstance(stg, dict):
+                        continue
+                    lg_name = stg.get("Snm") or ""
+                    country = stg.get("Cnm") or ""
+                    for ev in stg.get("Events") or []:
+                        t1_list = ev.get("T1") or []
+                        t2_list = ev.get("T2") or []
+                        if not t1_list or not t2_list:
+                            continue
+                        t1, t2 = t1_list[0], t2_list[0]
+                        row: Dict[str, Any] = {
+                            "h": t1.get("Nm") or "",
+                            "a": t2.get("Nm") or "",
+                            "lg": lg_name,
+                            "c": country,
+                        }
+                        if t1.get("Img"):
+                            row["hl"] = f"{img_prefix}{t1['Img']}"
+                        if t2.get("Img"):
+                            row["al"] = f"{img_prefix}{t2['Img']}"
+                        if t1.get("Fc"):
+                            row["hc"] = t1["Fc"]
+                        if t2.get("Fc"):
+                            row["ac"] = t2["Fc"]
+                        matches.append(row)
+                return {"dates": clean_dates, "count": len(matches), "matches": matches}
+            except Exception:
+                return None
+
+        espn_res, fs_res, ls_res = await asyncio.gather(
+            _fetch_espn_compact(),
+            _fetch_fs(),
+            _fetch_ls(),
+        )
+        live_res = state._cached_live_payload if is_today else None
+        payload = {
+            "dates": clean_dates,
+            "isoDate": iso_date,
+            "fetchedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "espn": espn_res,
+            "flashscore": fs_res,
+            "livescore": ls_res,
+            "live": live_res,
+        }
+        state._search_cache[cache_key] = (time.monotonic(), payload)
+        cc = (
+            "public, max-age=12, s-maxage=25, stale-while-revalidate=25"
+            if is_today
+            else "public, max-age=300, s-maxage=1800, stale-while-revalidate=1800"
+        )
+        return JSONResponse(content=payload, headers={"Cache-Control": cc})
+
     @app.get("/v2/match-bundle")
     async def v2_match_bundle(
         home: str = Query(..., min_length=2),
