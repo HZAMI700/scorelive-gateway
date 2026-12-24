@@ -66,6 +66,7 @@ class GatewayState:
         self._cached_live_payload: Optional[Dict[str, Any]] = None
         self._cached_live_ts: float = 0.0
         self._cached_live_sig: str = ""
+        self._cached_live_by_id: Dict[str, Tuple[Any, ...]] = {}
         self._live_sse_queues: set[asyncio.Queue[str]] = set()
 
     @property
@@ -350,26 +351,48 @@ class GatewayState:
 
         ts_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         payload = {"count": len(matches), "matches": matches, "ts": ts_iso}
-        sig = json.dumps(
-            [
-                (
-                    m.get("id"),
-                    (m.get("home") or {}).get("score"),
-                    (m.get("away") or {}).get("score"),
-                    (m.get("status") or {}).get("minute"),
-                    (m.get("status") or {}).get("finished"),
-                )
-                for m in matches
-            ],
-            separators=(",", ":"),
-        )
+        new_by_id: Dict[str, Tuple[Any, ...]] = {}
+        delta_matches: List[Dict[str, Any]] = []
+        for m in matches:
+            mid = str(m.get("id") or "")
+            if not mid:
+                continue
+            st_obj = m.get("status") or {}
+            h_obj = m.get("home") or {}
+            a_obj = m.get("away") or {}
+            row_sig = (
+                h_obj.get("score"),
+                a_obj.get("score"),
+                h_obj.get("redCards"),
+                a_obj.get("redCards"),
+                st_obj.get("minute"),
+                st_obj.get("finished"),
+                st_obj.get("live"),
+            )
+            new_by_id[mid] = row_sig
+            if self._cached_live_by_id.get(mid) != row_sig:
+                delta_matches.append(m)
+
+        sig = json.dumps(list(new_by_id.items()), separators=(",", ":"))
         changed = sig != self._cached_live_sig
+        had_prev = bool(self._cached_live_by_id)
         self._cached_live_payload = payload
         self._cached_live_ts = time.monotonic()
         self._cached_live_sig = sig
+        self._cached_live_by_id = new_by_id
 
         if changed and self._live_sse_queues:
-            frame = f"event: snapshot\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if had_prev and delta_matches and len(delta_matches) < len(matches):
+                # True Delta SSE: send ONLY the changed matches (~200-600 bytes instead of 40KB!)
+                delta_payload = {
+                    "type": "delta",
+                    "count": len(delta_matches),
+                    "matches": delta_matches,
+                    "ts": ts_iso,
+                }
+                frame = f"event: delta\ndata: {json.dumps(delta_payload, ensure_ascii=False)}\n\n"
+            else:
+                frame = f"event: snapshot\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
             for q in list(self._live_sse_queues):
                 if q.full():
                     try:
@@ -1116,9 +1139,17 @@ def create_app(
     async def media_logo_resolver(
         name: str = Query(..., min_length=2),
         kind: str = Query(default="team"),
+        country: Optional[str] = Query(default=None),
     ) -> Response:
         """Resolves & serves a verified PNG logo for ANY club or league missing an ESPN icon."""
-        ck = f"logo_bytes|{kind}|{name.strip().lower()}"
+        clean_name = name.strip().lower()
+        clean_country = (country or "").strip().lower()
+        # Never return England Premier League / Saudi Al Ittihad for unscoped generic names
+        if kind == "league" and not clean_country and clean_name in (
+            "premier league", "ligue 1", "ligue 2", "serie a", "serie b", "la liga", "liga", "bundesliga", "super league"
+        ):
+            raise HTTPException(status_code=404, detail="Ambiguous league without country")
+        ck = f"logo_bytes|{kind}|{clean_country}|{clean_name}"
         if ck in _media_cache:
             data, ctype = _media_cache[ck]
             return Response(
@@ -1621,6 +1652,89 @@ def create_app(
                 "shots": [],
             },
             headers={"Cache-Control": "public, max-age=120"},
+        )
+
+    @app.get("/v2/match-bundle")
+    async def v2_match_bundle(
+        home: str = Query(..., min_length=2),
+        away: str = Query(..., min_length=2),
+        date: Optional[str] = Query(default=None),
+        include_lineups: bool = Query(default=False),
+        finished: bool = Query(default=False),
+        home_score: Optional[int] = Query(default=None),
+        away_score: Optional[int] = Query(default=None),
+    ) -> JSONResponse:
+        """Single-call aggregated match enrichment bundle (stats + events + form + H2H +
+        365Scores momentum/ratings/shots + optional fallback lineups) executed in parallel
+        server-side and cached at Cloudflare Edge for FotMob-grade single-RTT match opens."""
+        async def _safe_extra() -> Dict[str, Any]:
+            try:
+                r = await asyncio.wait_for(
+                    fallback_match_extra(home=home, away=away, date=date),
+                    timeout=5.5,
+                )
+                return json.loads(bytes(r.body).decode("utf-8"))
+            except Exception:
+                return {"found": False, "stats": [], "events": [], "home_form": [], "away_form": [], "h2h": []}
+
+        async def _safe_momentum() -> Dict[str, Any]:
+            try:
+                r = await asyncio.wait_for(
+                    fallback_momentum(
+                        home=home,
+                        away=away,
+                        date=date,
+                        home_score=home_score,
+                        away_score=away_score,
+                    ),
+                    timeout=5.0,
+                )
+                return json.loads(bytes(r.body).decode("utf-8"))
+            except Exception:
+                return {"found": False, "momentum": [], "xg_flow": [], "markers": [], "home_ratings": [], "away_ratings": []}
+
+        async def _safe_s365_stats() -> Dict[str, Any]:
+            try:
+                r = await asyncio.wait_for(
+                    match_player_stats_365(home=home, away=away, date=date, finished=finished),
+                    timeout=5.0,
+                )
+                return json.loads(bytes(r.body).decode("utf-8"))
+            except Exception:
+                return {"found": False, "team_stats": [], "home_players": [], "away_players": [], "shots": []}
+
+        async def _safe_lineups() -> Optional[Dict[str, Any]]:
+            if not include_lineups:
+                return None
+            try:
+                r = await asyncio.wait_for(
+                    fallback_lineups(home=home, away=away, date=date),
+                    timeout=5.5,
+                )
+                return json.loads(bytes(r.body).decode("utf-8"))
+            except Exception:
+                return {"found": False, "home": {"starters": [], "subs": []}, "away": {"starters": [], "subs": []}}
+
+        extra_res, mom_res, s365_res, lineups_res = await asyncio.gather(
+            _safe_extra(),
+            _safe_momentum(),
+            _safe_s365_stats(),
+            _safe_lineups(),
+        )
+        cc = (
+            "public, max-age=180, s-maxage=900, stale-while-revalidate=900"
+            if finished
+            else "public, max-age=12, s-maxage=35, stale-while-revalidate=35"
+        )
+        return JSONResponse(
+            content={
+                "extra": extra_res,
+                "momentum": mom_res,
+                "s365_stats": s365_res,
+                "lineups": lineups_res,
+                "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            },
+            headers={"Cache-Control": cc},
         )
 
     return app
